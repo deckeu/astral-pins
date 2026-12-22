@@ -1,0 +1,40 @@
+name: Windows build
+on:
+  pull_request:
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+  push:
+    branches: [main]
+    paths: ["windows/**", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest==9.2.0 pyinstaller==6.22.3
+      - run: python -m pytest -q
+      - name: Build
+        run: pyinstaller --noconfirm --windowed --name astral-pins astral_app.py
+      - name: Start the built program
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/astral-pins/astral-pins.exe -ArgumentList "--smoke-test" -PassThru
+          if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "did not exit" }
+          Get-Content "$env:LOCALAPPDATA/astral-pins/astral-pins.log"
+          if ($p.ExitCode -ne 0) { throw "exit code $($p.ExitCode)" }
+          if (-not (Select-String "watchdog started" "$env:LOCALAPPDATA/astral-pins/astral-pins.log")) { throw "watchdog did not start" }
+          if (Select-String "monitor error" "$env:LOCALAPPDATA/astral-pins/astral-pins.log") { throw "watchdog error" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: astral-pins-windows
+          path: windows/dist/astral-pins
+          if-no-files-found: error

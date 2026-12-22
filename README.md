@@ -1,6 +1,7 @@
 # astral-pins
 
-Per-pin **12V-2x6 / 12VHPWR** current monitoring and over-current watchdog for Linux:
+Per-pin **12V-2x6 / 12VHPWR** current monitoring and over-current watchdog for Linux
+(and, as an [untested preview](#windows-preview), Windows):
 the GPU Tweak III "Power Detector+" experience for **ASUS ROG Astral** RTX 50 cards,
 plus optional **Thermal Grizzly WireView Pro II** support.
 
@@ -78,10 +79,39 @@ journalctl --user -u astral-pins -f
 
 Thresholds are constants at the top of the watchdog section in `astral-pins`.
 
+## Windows (preview)
+
+> **Not yet tested on a Windows PC with the real hardware.** Don't rely on it for
+> protection until you have compared its readings with GPU Tweak III or HWiNFO.
+
+`windows/` holds a separate program with the same limits, alerts, 30 s auto-shutdown and
+popup, in a single process with a tray icon. It needs 64-bit Windows 10/11 and the NVIDIA
+driver, and no administrator rights. Differences from the Linux version:
+
+- Astral pins are numbered 1-6, as other Windows tools do. Pin 1 is `P0` on Linux.
+- Only known ROG Astral cards are read (list in `windows/astral_hw.py`).
+- It runs only while you are logged in. Turn on *Start with Windows* in the tray menu.
+- The alert doesn't take keyboard focus, so typing in a game can't answer it. Exclusive
+  fullscreen games may hide it; the countdown runs anyway.
+- The tray menu also has a dry-run test alert, a diagnostics report and the log.
+
+Close Thermal Grizzly's software first: only one program can use the WireView.
+
+The *Windows build* GitHub Actions workflow produces the packaged program
+(`astral-pins-windows`; unzip it and run `astral-pins.exe`). It isn't code-signed, so
+SmartScreen may warn about it. To run from source instead (Python 3.12):
+
+```powershell
+cd windows
+pip install -r requirements.txt
+python astral_app.py
+```
+
 ## How it talks to the hardware
 
 **ROG Astral** — I2C address `0x2B` on one of the NVIDIA buses, 24 bytes from register
-`0x80`: 6 pins × (u16 mV, u16 mA), big-endian, SMBus byte-data **reads only**.
+`0x80`: 6 pins × (u16 mV, u16 mA), big-endian, SMBus byte-data **reads only**. On
+Windows the same block is read through NVAPI's I2C read call.
 
 **WireView Pro II** — USB CDC-ACM (`0483:5740`), 115200 8N1, polled. Commands sent:
 `0x01` (identify), `0x04` (100-byte little-endian sensor frame, sanity-checked since the
@@ -105,6 +135,8 @@ not a certified safety device: inspect and seat your power cable properly.
 - [wireview-hwmon](https://github.com/emaspa/wireview-hwmon) and
   [wireview-linux](https://github.com/emaspa/wireview-linux) — WireView Pro II protocol
 - [wireview-monitor](https://github.com/panayotovip/wireview-monitor)
+- [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) and
+  [12vhpwr-guard](https://github.com/humza-khalid/12vhpwr-guard): NVAPI sensor access and card ids
 
 ## License
 

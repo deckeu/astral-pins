@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0 — unreleased
+
+- Windows preview (`windows/`): tray icon, popup, alerts and auto-shutdown for the ROG
+  Astral and WireView Pro II. Not yet tested on real Windows hardware.
+
 ## 1.0.0 — 2026-11-25
 
 First release.
