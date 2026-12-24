@@ -23,12 +23,17 @@ import java.util.Map;
 
 /** Draws one card per sensor; drawn in units of a 400-wide card and scaled to the screen. */
 final class DashView extends View {
+    static final int BARS = 0, PINS = 1, STACK = 2;
+    static final String[] VIEWS = {"bars", "graphs", "stacked"};
+    // Pin areas of the stacked graph. None is close to the green, amber and red of the status,
+    // and neighbours stay distinct with the common kinds of colour blindness.
+    private static final int[] AREAS = {0xFF2A76C3, 0xFFA32C74, 0xFF9583FA, 0xFF08ACB9, 0xFF7444B4, 0xFFD76AC0};
     private static final int SPAN_S = 120, POINTS = 120;    // default time axis: the longer of both
     private static final int KEEP = 7500;                   // samples kept: 12 minutes at 100 ms
     private static final int REPEAT_MS = 900;               // repeats are stored only this often
     private static final int SETTLE_MS = 450;               // numbers and bars change this often
     private static final float SCALE_A = 10, MIN_W = 400, MIN_H = 330, MIN_H_GRAPHS = 400;
-    private static final float[] TOPS = {2, 4, 6, 8, 10, 12, 16, 20, 30, 60, 100, 200, 300, 400,
+    private static final float[] TOPS = {2, 4, 6, 8, 10, 12, 16, 20, 30, 40, 50, 60, 100, 200, 300, 400,
             500, 600, 800, 1000, 2000};
     private static final long HOLD_MS = 4000;       // a reading stays this long after a touch
 
@@ -46,6 +51,7 @@ final class DashView extends View {
     private static final class Slice {
         final long id;
         final float[] hi;
+        float[] top = {};                           // all pins of the reading with the highest total
         float ago;                                  // ms
         int n;
 
@@ -57,12 +63,21 @@ final class DashView extends View {
         void add(float age, float[] amps, float watts) {
             n++;
             ago += (age - ago) / n;
+            if (n == 1 || watts > hi[amps.length]) top = amps;
             for (int i = 0; i < hi.length; i++)
                 hi[i] = Math.max(hi[i], i < amps.length ? amps[i] : watts);
         }
+
+        /** The upper edge of the first pins' areas, stacked; with all of them, the total. */
+        float edge(int pins, boolean inAmps) {
+            float part = 0, all = 0;
+            for (int i = 0; i < top.length; i++) { all += top[i]; if (i < pins) part += top[i]; }
+            return inAmps ? part : all > 0 ? part / all * hi[top.length] : 0;
+        }
     }
 
-    boolean connected, graphs, silenced;
+    boolean connected, silenced, inAmps;
+    int view;
     int level;
     String problem;
     private int interval;                           // ms
@@ -74,6 +89,7 @@ final class DashView extends View {
     private Canvas c;
     private float touchX = -1, touchY = -1;         // on the view; -1: nothing pointed at
     private float px, py;                           // the same in the units of the current card
+    private Slice picked;                           // the pointed-at one of the graph just drawn
     private Runnable tip;                           // drawn last, above the card
     private final Runnable letGo = () -> { touchX = -1; invalidate(); };
 
@@ -255,7 +271,7 @@ final class DashView extends View {
         long minute = System.currentTimeMillis() / 60_000;
         float dx = (minute % 5 - 2) * d, dy = (minute / 5 % 5 - 2) * d;
         c.translate(dx, dy);
-        float minH = graphs ? MIN_H_GRAPHS : MIN_H;
+        float minH = view == PINS ? MIN_H_GRAPHS : MIN_H;
         if (!connected || r == null) {
             message(w, h, d, problem == null ? "Connecting…" : problem);
             return;
@@ -327,20 +343,45 @@ final class DashView extends View {
         text(w - 18, 60, s.level == 2 ? "CRITICAL" : s.level == 1 ? "WARNING" : "OK", 14,
                 s.level == 2 ? Ui.RED : s.level == 1 ? Ui.AMBER : Ui.GREEN, true, false, 'r');
 
-        float minH = graphs ? MIN_H_GRAPHS : MIN_H;
-        float graphH = (h - minH) * (graphs ? .2f : .35f) + 58, bottom = h - 12;
+        if (view == STACK) { stacked(s, data, w, h); return; }
+        float minH = view == PINS ? MIN_H_GRAPHS : MIN_H;
+        float graphH = (h - minH) * (view == PINS ? .2f : .35f) + 58, bottom = h - 12;
         float statY = bottom - graphH - 10, top = 74, room = statY - 16 - top;
-        if (graphs) pinGraphs(s, t, data, w, top, room);
+        if (view == PINS) pinGraphs(s, t, data, w, top, room);
         else bars(s, t, w, top, room);
 
-        float lo = Float.MAX_VALUE, hi = 0;
-        for (float a : s.amps) { lo = Math.min(lo, a); hi = Math.max(hi, a); }
-        text(18, statY, String.format(Locale.US, "spread %.2f A", hi - lo), 11, Ui.DIM, false, true, 'l');
-        text(w - 18, statY, s.info, 11, s.info.startsWith("Fault") ? Ui.AMBER : Ui.DIM, false, false, 'r');
-
+        stats(s, w, statY);
         float max = 50;
         for (Slice x : data) max = Math.max(max, x.hi[s.amps.length]);
         graph(data, s.amps.length, 18, bottom - graphH, w - 36, graphH, max, "W", Ui.GREEN);
+    }
+
+    private void stats(Reading.Source s, float w, float y) {
+        float lo = Float.MAX_VALUE, hi = 0;
+        for (float a : s.amps) { lo = Math.min(lo, a); hi = Math.max(hi, a); }
+        text(18, y, String.format(Locale.US, "spread %.2f A", hi - lo), 11, Ui.DIM, false, true, 'l');
+        text(w - 18, y, s.info, 11, s.info.startsWith("Fault") ? Ui.AMBER : Ui.DIM, false, false, 'r');
+    }
+
+    /** All pins in one graph, on top of each other: the upper edge is the total. */
+    private void stacked(Reading.Source s, List<Slice> data, float w, float h) {
+        int n = s.amps.length, cols = w > 620 ? 6 : 3, rows = (n + cols - 1) / cols;
+        float statY = h - 18, legend = statY - 18 - rows * 24, max = inAmps ? 4 : 50;
+        for (Slice d : data) max = Math.max(max, d.edge(n, inAmps));
+        graph(data, -1, 18, 90, w - 36, legend - 6 - 90, max, inAmps ? "A" : "W", Ui.FG);
+        // The legend has the values of the pointed-at reading, otherwise the current ones.
+        float sum = 0;
+        for (float a : s.amps) sum += a;
+        for (int i = 0; i < n; i++) {
+            float x = 18 + i % cols * (w - 36) / cols, base = legend + 19 + i / cols * 24;
+            rect(x, base - 11, 12, 12, AREAS[i % AREAS.length], 1);
+            text(x + 18, base, s.labels[i], 14, Ui.DIM, true, false, 'l');
+            float v = picked != null ? picked.edge(i + 1, inAmps) - picked.edge(i, inAmps)
+                    : inAmps || sum <= 0 ? s.amps[i] : (float) (s.amps[i] / sum * s.watts);
+            text(x + 42, base, String.format(Locale.US, inAmps ? "%.2f A" : "%.0f W", v), 14,
+                    picked == null && s.amps[i] >= r.warn ? color(s.amps[i]) : Ui.FG, true, true, 'l');
+        }
+        stats(s, w, statY);
     }
 
     private void bars(Reading.Source s, Track t, float w, float top, float room) {
@@ -379,6 +420,7 @@ final class DashView extends View {
 
     /**
      * A line over time: value axis on the left, time axis below, and the pointed-at reading.
+     * which: the pin, their number for watts, or -1 for the total with the pins' areas below it.
      */
     private void graph(List<Slice> data, int which, float x, float y, float w, float h, float hi,
                        String unit, int col) {
@@ -393,7 +435,7 @@ final class DashView extends View {
             String s = String.format(Locale.US, value == Math.round(value) ? "%.0f " : "%.1f ", value);
             text(gx - 4, ly + (i == 0 ? 0 : i == steps ? 7 : 3), s + unit, 9, Ui.DIM, false, false, 'r');
         }
-        if (unit.equals("A")) {
+        if (unit.equals("A") && which >= 0) {       // the limits are for one pin
             if (r.warn < max) rect(gx, y + gh - gh * r.warn / max, gw, 1, Ui.AMBER, .7f);
             if (r.limit < max) rect(gx, y + gh - gh * r.limit / max, gw, 1, Ui.RED, .7f);
         }
@@ -403,7 +445,9 @@ final class DashView extends View {
         text(gx + gw / 2, y + h - 2, ago(span / 2), 9, Ui.DIM, false, false, 'c');
         text(gx + gw, y + h - 2, "now", 9, Ui.DIM, false, false, 'r');
 
-        int size = data.size(), near = -1;
+        int size = data.size(), near = -1, pins = data.get(0).hi.length - 1;
+        float[] v = new float[size];
+        picked = null;
         float[] xs = new float[size], ys = new float[size];
         float gap = Math.max(interval * 2.5f + 2000, 1.6f * sliceMs());
         c.save();
@@ -411,10 +455,27 @@ final class DashView extends View {
         for (int from = 0, i = 0; i < size; i++) {
             Slice s = data.get(i);
             xs[i] = gx + gw - gw * s.ago / (span * 1000f);
-            ys[i] = y + gh - gh * Math.min(1, s.hi[which] / max);
+            v[i] = which < 0 ? s.edge(pins, inAmps) : s.hi[which];
+            ys[i] = y + gh - gh * Math.min(1, v[i] / max);
             if (xs[i] >= gx - .5f && (near < 0 || Math.abs(xs[i] - px) < Math.abs(xs[near] - px))) near = i;
             if (i + 1 < size && s.ago - data.get(i + 1).ago <= gap) continue;
             // The end of an unbroken stretch.
+            // Drawn from the top down, so each area covers the ones above its edge.
+            for (int a = which < 0 ? pins : 0; a > 0; a--) {
+                path.rewind();
+                path.moveTo(xs[from], y + gh);
+                for (int k = from; k <= i; k++)
+                    path.lineTo(xs[k], y + gh - gh * Math.min(1, data.get(k).edge(a, inAmps) / max));
+                path.lineTo(xs[i], y + gh);
+                path.close();
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(AREAS[(a - 1) % AREAS.length]);
+                c.drawPath(path, p);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(1);
+                p.setColor(Ui.PANEL);
+                c.drawPath(path, p);
+            }
             path.rewind();
             path.moveTo(xs[from], ys[from]);
             for (int k = from + 1; k <= i; k++) path.lineTo(xs[k], ys[k]);
@@ -429,7 +490,8 @@ final class DashView extends View {
 
         if (px < gx || px > gx + gw || py < y || py > y + gh || near < 0) return;
         Slice at = data.get(near);
-        float lx = xs[near], ly = ys[near], value = at.hi[which];
+        float lx = xs[near], ly = ys[near], value = v[near];
+        picked = at;
         long secs = Math.round(at.ago / 1000.0);
         String s = String.format(Locale.US, unit.equals("A") ? "%.2f %s" : "%.0f %s", value, unit)
                 + (secs == 0 ? "  now" : "  " + (secs < 120 ? secs + " s ago"

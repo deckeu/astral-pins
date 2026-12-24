@@ -465,3 +465,26 @@ def test_phone_is_offered_once(app, monkeypatch, answer):
         assert "PC&lt;1&gt;" in d.body.text() and not ph.settings.get("phone_asked")
         d.yes.click()
     assert saved[-1]["phone_asked"] and not mod.PhoneOffer.wanted(ph.settings)
+
+
+@pytest.mark.parametrize("unit", ["W", "A"])
+def test_stacked_pins_add_up_to_one_measured_total(app, unit):
+    mod, _ = app
+    s = mod.Source("wireview")
+    for i in range(300):
+        a = [2 + (i * k) % 7 * .3 for k in range(1, 7)]
+        s.update({"pins": pins(*a), "t": i * .1, "level": 0})
+    totals = [round(sum(a) if unit == "A" else w, 6) for w, a in zip(s.watts, s.amps)]
+    data = s.visible(120, True)
+    assert len(data) > 20
+    for _, w, amps in data:
+        assert list(amps) in [list(x) for x in s.amps]          # one reading, not a mix
+        edges = mod.stack(w, amps, unit)
+        assert edges == sorted(edges) and round(edges[-1], 6) in totals
+    assert mod.stack(0, [0] * 6, "W") == [0] * 6
+
+
+def test_old_setting_still_opens_the_pin_graphs(app):
+    mod, _ = app
+    assert mod.Readout([mod.Source("astral")], {"pin_graphs": True}, print).shown() == "pins"
+    assert mod.Readout([mod.Source("astral")], {}, print).shown() == ""

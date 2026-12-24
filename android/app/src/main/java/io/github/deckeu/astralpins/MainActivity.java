@@ -12,6 +12,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.text.TextUtils;
 import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.View;
@@ -35,7 +36,7 @@ public class MainActivity extends Activity {
     private Store.Pc pc;
     private volatile int interval;                  // ms; follows the PC unless set otherwise
     private long lastDrawn;
-    private TextView title, mode;
+    private TextView title, unit, mode;
     private DashView dash;
     private volatile Thread poller;
     private ToneGenerator tone;
@@ -57,20 +58,16 @@ public class MainActivity extends Activity {
         title.setTextSize(15);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setSingleLine();
+        title.setEllipsize(TextUtils.TruncateAt.END);
         bar.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        mode = new TextView(this);
-        mode.setTextSize(15);
-        mode.setTextColor(Ui.FG);
-        mode.setTypeface(Typeface.DEFAULT_BOLD);
-        mode.setGravity(Gravity.CENTER);
-        mode.setMinHeight(Ui.dp(this, 48));
-        mode.setPadding(Ui.dp(this, 16), 0, Ui.dp(this, 16), 0);
-        mode.setOnClickListener(v -> {
-            dash.graphs = !dash.graphs;
-            store.graphs(dash.graphs);
-            show();
+        unit = barButton(bar, () -> {
+            dash.inAmps = !dash.inAmps;
+            store.inAmps(dash.inAmps);
         });
-        bar.addView(mode);
+        mode = barButton(bar, () -> {
+            dash.view = (dash.view + 1) % DashView.VIEWS.length;
+            store.view(dash.view);
+        });
         ImageButton settings = new ImageButton(this, null, android.R.attr.borderlessButtonStyle);
         settings.setImageResource(R.drawable.ic_settings);
         settings.setContentDescription("Settings");
@@ -79,7 +76,8 @@ public class MainActivity extends Activity {
         bar.addView(settings, new LinearLayout.LayoutParams(size, size));
         root.addView(bar, new LinearLayout.LayoutParams(-1, -2));
         dash = new DashView(this);
-        dash.graphs = store.graphs();
+        dash.view = store.view();
+        dash.inAmps = store.inAmps();
         dash.setOnClickListener(v -> silence());
         root.addView(dash, new LinearLayout.LayoutParams(-1, 0, 1));
         root.setOnApplyWindowInsetsListener((v, in) -> {
@@ -96,6 +94,19 @@ public class MainActivity extends Activity {
             return in;
         });
         setContentView(root);
+    }
+
+    private TextView barButton(LinearLayout bar, Runnable action) {
+        TextView t = new TextView(this);
+        t.setTextSize(15);
+        t.setTextColor(Ui.FG);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        t.setGravity(Gravity.CENTER);
+        t.setMinHeight(Ui.dp(this, 48));
+        t.setPadding(Ui.dp(this, 12), 0, Ui.dp(this, 12), 0);
+        t.setOnClickListener(v -> { action.run(); show(); });
+        bar.addView(t);
+        return t;
     }
 
     @Override protected void onStart() {
@@ -218,7 +229,9 @@ public class MainActivity extends Activity {
         int level = connected ? reading.level() : 0;
         title.setText(connected ? "●  " + reading.name : "○  " + pc.name + " – not connected");
         title.setTextColor(connected ? Ui.GREEN : Ui.AMBER);
-        mode.setText(dash.graphs ? "Show bars" : "Show graphs");
+        mode.setText("Show " + DashView.VIEWS[(dash.view + 1) % DashView.VIEWS.length]);
+        unit.setVisibility(dash.view == DashView.STACK ? View.VISIBLE : View.GONE);
+        unit.setText(dash.inAmps ? "In watts" : "In amps");
         keepAwake(connected);
         dash.connected = connected;
         alarm(level, now);

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.2.0 — 2026-12-24
+
+- Stacked graph in the popups and the Android app: every pin in its own colour, adding up to the
+  total in watts or amps.
+
 ## 1.1.0 — 2026-12-24
 
 - Windows preview (`windows/`): tray icon, popup, alerts and auto-shutdown for the ROG
