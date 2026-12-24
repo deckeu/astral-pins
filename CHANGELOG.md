@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.0 — 2026-12-24
+
+- New limits: critical from 9.2 A per pin (was 9.5), the lower end of what the contacts are rated
+  for; warning from 8.8 A (was 8.5), because 8.3 A is normal at 600 W.
+- Uneven load is now found at low power, too, and the alert names the pin and the likely cause. The
+  largest allowed difference between two pins can be set from 1 to 8 A (normally 3 A).
+- Linux and Windows update themselves: confirm the notification or press *Update*, and the new
+  version is downloaded, checked, installed and started. If it doesn't run, the old one comes back.
+- The button at the bottom right of the popup is now called *Settings*.
+
 ## 1.3.0 — 2026-12-24
 
 - Looks for a new version once a day and suggests the update: in the popups, as one notification

@@ -57,10 +57,10 @@ def test_sensor_read_and_fallback(monkeypatch, block):
 def run(monkeypatch, tmp_path):
     mod = load()
 
-    def simulate(current, seconds, ms=1000, answer_at=None):
+    def simulate(current, seconds, ms=1000, answer_at=None, spread=3):
         """current(t) -> amps, or None for a failed read. Returns [(second, event)]."""
         clock, events = [0.0], []
-        (tmp_path / "watch.json").write_text(json.dumps({"interval_ms": ms}))
+        (tmp_path / "watch.json").write_text(json.dumps({"interval_ms": ms, "max_spread_a": spread}))
 
         class Dialog:
             returncode = 1                          # "Ignore"
@@ -132,3 +132,19 @@ def test_ignore_keeps_quiet_for_five_minutes(run):
 def test_failed_read_does_not_cancel_the_countdown(run):
     events = run(lambda t: None if t == 15 else HOT, 60)
     assert [e for _, e in events] == ["alert 2", "poweroff"] and events[1][0] <= 34
+
+
+@pytest.mark.parametrize("amps,expected", [
+    ((8.33,) * 6, []),                              # 600 W, shared evenly
+    ((9.3, 8, 8, 8, 8, 8), ["alert 2", "poweroff"]),
+    ((9, 3, 4, 3.5, 3, 4), ["alert 1"]),            # warns, but never shuts down by itself
+    ((4, 1, 1, 1, 1, 1), ["alert 1"]),
+])
+def test_scenarios(run, amps, expected):
+    assert [e for _, e in run(lambda t: amps, 120)] == expected
+
+
+@pytest.mark.parametrize("spread,expected", [(1, ["alert 1"]), (2, ["alert 1"]), (2.5, []), ("x", [])])
+def test_maximum_difference_is_adjustable(run, spread, expected):
+    events = run(lambda t: (5, 3, 4, 4, 4, 4), 20, spread=spread)
+    assert [e for _, e in events] == expected

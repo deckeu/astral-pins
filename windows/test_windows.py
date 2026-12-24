@@ -55,10 +55,19 @@ def pins(*amps, v=12.1):
 
 @pytest.mark.parametrize("p,faults,level", [
     (pins(4, 4, 4, 4, 4, 4), (), 0),
-    (pins(8.5, 8, 8, 8, 8, 8), (), 1),
-    (pins(9.5, 8, 8, 8, 8, 8), (), 2),
+    (pins(8.33, 8.33, 8.33, 8.33, 8.33, 8.33), (), 0),      # 600 W, shared evenly
+    (pins(8.7, 8.4, 8.3, 8.3, 8.2, 8.1), (), 0),            # 600 W, normal differences
+    (pins(8.8, 8, 8, 8, 8, 8), (), 1),
+    (pins(9.19, 8, 8, 8, 8, 8), (), 1),
+    (pins(9.2, 8, 8, 8, 8, 8), (), 2),
+    (pins(9, 3, 4, 3.5, 3, 4), (), 1),                      # one pin does most of the work
+    (pins(4, 1, 1, 1, 1, 1), (), 1),                        # the same at 110 W
+    (pins(.7, .52, .6, .66, .58, .62), (), 0),              # idle
+    (pins(3, 2, 2, 2, 2, 2), (), 0),
+    (pins(5, 8, 8, 8, 8, 8), (), 1),
     (pins(1, 4, 4, 4, 4, 4), (), 1),            # uneven under load
-    (pins(0, 3, 3, 3, 3, 0), (), 0),            # uneven, but too little load to matter
+    (pins(0, 3, 3, 3, 3, 3), (), 1),            # a pin without contact, 180 W
+    (pins(0, .6, .6, .6, .6, .6), (), 0),       # too little current to tell
     (pins(3, 3, 3, 3, 3, 3, v=11.3), (), 1),    # voltage sag
     (pins(1, 1, 1, 1, 1, 1), ("x",), 1),
 ])
@@ -126,6 +135,34 @@ def test_timing_does_not_depend_on_the_interval(ms):
     assert feed(1.7) == []                          # a short spike, however many samples
     (t1, a1), (t2, a2) = feed(38)[:2]
     assert (a1, a2) == ("show", "shutdown") and 1.8 <= t1 <= 4 and 30 <= t2 - t1 <= 30 + ms / 1000
+
+
+def test_uneven_load_names_the_pin_and_the_likely_cause():
+    why = " ".join(core.assess(pins(3, 9, 4, 3.5, 3, 4))[1])
+    assert "pin 2 carries 9.00 A, the others 3.50 A" in why and "bad contact" in why
+
+
+@pytest.mark.parametrize("limit,level", [(1.0, 1), (2.0, 1), (2.1, 0), (8.0, 0)])
+def test_maximum_difference_is_adjustable(limit, level):
+    assert core.assess(pins(5.1, 3.1, 4, 4, 4, 4), (), limit)[0] == level
+    assert core.assess(pins(9.3, 9.3, 9.3, 9.3, 9.3, 9.3), (), limit)[0] == 2
+
+
+@pytest.mark.parametrize("value,used", [(None, 3), ("5", 3), (True, 3), (float("nan"), 3), (0, 1),
+                                        (4.5, 4.5), (99, 8), (float("inf"), 8)])
+def test_unusable_maximum_difference(value, used):
+    assert core.valid_spread(value) == used
+
+
+def test_linux_has_the_same_limits_and_rules():
+    here = os.path.dirname(os.path.abspath(__file__))
+    mine, linux, phone = (open(os.path.join(here, f), encoding="utf-8").read() for f in
+                          ("astral_core.py", "../astral-pins", "../astral_phone.py"))
+    for a, b in (("# 600 W is 50 A", "SUSTAIN, "), ("SPREAD_A = ", "VSAG_V = "),
+                 ("def valid_spread(", "def assess(")):
+        part = mine[mine.index(a):]
+        assert part[:part.index(b)] in linux
+    assert f"config, {core.WARN_A}, {core.LIMIT_A}," in phone
 
 
 def test_linux_watchdog_uses_the_same_alarm():
@@ -378,7 +415,7 @@ def test_interval_setting(app, monkeypatch):
     monkeypatch.setattr(mod, "save_settings", lambda d: None)
     assert [mod.Phone({"interval_ms": v}, print).interval_ms()
             for v in (250, 5, 99999, "x", None, True)] == [250, 100, 2000, 1000, 1000, 1000]
-    d = mod.IntervalDialog(1000)
+    d = mod.SettingsDialog(1000, 3.0)
     assert "⚠" not in d.note.text()
     d.field.setValue(100)
     assert "WireView" in d.note.text()
@@ -507,3 +544,94 @@ def test_update_is_announced_once_and_stays_in_the_popup(app, monkeypatch):
     assert len(shown) == 2 and tray.readout.update_to is None
     tray.timer.stop()
     tray.tray.hide()
+
+
+# -------------------------------------------------------------- self-update ---
+def folder(path, text):
+    (path / "_internal").mkdir(parents=True)
+    (path / "_internal" / "lib.dll").write_text(text)
+    (path / "astral-pins.exe").write_text(text)
+    return path
+
+
+def content(path):
+    return {str(p.relative_to(path)): p.read_text() for p in path.rglob("*") if p.is_file()}
+
+
+def test_update_replaces_only_the_program(app, tmp_path):
+    mod, _ = app
+    old, new = folder(tmp_path / "old", "1"), folder(tmp_path / "new", "2")
+    (old / "holiday.jpg").write_text("mine")
+    mod.copy_new(new, old)
+    assert (old / "astral-pins.exe").read_text() == "1"         # still untouched
+    mod.swap_in(old, 0)
+    assert (old / "astral-pins.exe").read_text() == (old / "_internal/lib.dll").read_text() == "2"
+    mod.swap_back(old, 0)
+    assert (old / "astral-pins.exe").read_text() == (old / "_internal/lib.dll").read_text() == "1"
+    mod.clean_up(old)
+    assert content(old) == {"holiday.jpg": "mine", "astral-pins.exe": "1",
+                            os.path.join("_internal", "lib.dll"): "1"}
+
+
+@pytest.mark.parametrize("broken", range(4))
+def test_failed_rename_leaves_the_old_version(app, tmp_path, monkeypatch, broken):
+    mod, _ = app
+    old, new = folder(tmp_path / "old", "1"), folder(tmp_path / "new", "2")
+    mod.copy_new(new, old)
+    real, calls = mod.rename, []
+
+    def rename(a, b, patience):
+        calls.append(a)
+        if len(calls) == broken + 1:
+            raise PermissionError("in use")
+        real(a, b, patience)
+    monkeypatch.setattr(mod, "rename", rename)
+    with pytest.raises(PermissionError):
+        mod.swap_in(old, 0)
+    assert (old / "astral-pins.exe").read_text() == (old / "_internal/lib.dll").read_text() == "1"
+
+
+@pytest.fixture
+def tray(app, monkeypatch, tmp_path):
+    mod, _ = app
+    monkeypatch.setattr(mod, "save_settings", lambda d: None)
+    monkeypatch.setattr(mod.astral_phone, "watch_updates", lambda *a: None)
+    monkeypatch.setattr(mod, "load_settings", lambda: {})
+    monkeypatch.setattr(mod, "UPDATE_DIR", tmp_path / "update")
+    t = mod.Tray(mod.QApplication.instance(), mod.Monitor({}, dry_run=True))
+    t.told, t.quits = [], []
+    monkeypatch.setattr(t.tray, "showMessage", lambda *a: t.told.append(a[1]))
+    t.app = type("App", (), {"quit": lambda self: t.quits.append(1)})()
+    yield t
+    t.timer.stop()
+    t.tray.hide()
+
+
+def test_without_a_replaceable_program_the_page_opens(app, tray, monkeypatch):
+    mod, _ = app
+    opened = []
+    monkeypatch.setattr(tray.readout, "open_releases", lambda: opened.append(1))
+    tray.on_newest("9.0.0")
+    tray.ask_update()                                           # not a packaged program here
+    assert opened == [1]
+
+
+def test_no_update_during_an_alert(app, tray, monkeypatch, tmp_path):
+    mod, _ = app
+    monkeypatch.setattr(mod, "install_dir", lambda: tmp_path)
+    monkeypatch.setattr(tray.updater, "start", lambda *a: pytest.fail("started"))
+    tray.on_newest("9.0.0")
+    monkeypatch.setattr(tray, "alarmed", lambda: True)
+    tray.ask_update()
+    tray.on_update_ready()                                      # an alert during the download
+    assert "alert" in tray.told[-1] and not tray.quits
+
+
+def test_failed_download_keeps_the_old_version_running(app, tray, monkeypatch, tmp_path):
+    mod, _ = app
+
+    def broken(*a):
+        raise ValueError("damaged")
+    monkeypatch.setattr(mod.astral_phone, "download_update", broken)
+    tray.updater.work("9.0.0", tmp_path)
+    assert "damaged" in tray.told[-1] and not tray.quits and tray.readout.updating == ""

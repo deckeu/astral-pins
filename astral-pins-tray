@@ -8,7 +8,8 @@ It never touches the hardware itself. Left-click the icon to pop the readout up
 next to it (a layer-shell surface, so it can be placed at the icon on Wayland);
 click elsewhere, press Esc, or click the icon again to close it.
 """
-import http.client, json, math, os, re, socket, sys, threading, time, urllib.request
+import hashlib, http.client, json, math, os, re, shutil, socket, subprocess, sys, tarfile
+import threading, time, urllib.request
 from collections import deque
 
 import gi
@@ -42,7 +43,7 @@ KEEP = 7500             # samples kept: an hour at 1 s, 12 minutes at 100 ms
 REPEAT_S = 0.9          # a repeated value is stored only this often, so that graphs show
                         # a line between two new values instead of steps
 GAP_S = 6               # nothing measured for this long: leave a gap in the graph
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 GREEN, AMBER, RED, GREY = (0.30, 0.80, 0.40), (1.0, 0.70, 0.15), (0.95, 0.25, 0.25), (0.45, 0.45, 0.45)
 BLUE = (0.42, 0.67, 0.95)
@@ -338,17 +339,23 @@ def save_cfg(cfg):
 
 # --- updates (the same code in astral_phone.py and astral-pins-tray)
 RELEASES = "https://github.com/deckeu/astral-pins/releases/latest"
-LATEST = "https://api.github.com/repos/deckeu/astral-pins/releases/latest"
+DOWNLOAD = "https://github.com/deckeu/astral-pins/releases/download"
+API = "https://api.github.com/repos/deckeu/astral-pins/releases"
+MAX_DOWNLOAD = 300 << 20
+
+
+def ask_github(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "astral-pins",
+                                               "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read(1 << 20))
 
 
 def newer_version(current):
     """The number of the newest release if it is newer than current, else None.
 
     Raises OSError or ValueError if it can't be found out."""
-    req = urllib.request.Request(LATEST, headers={"User-Agent": "astral-pins",
-                                                  "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        d = json.loads(r.read(1 << 20))
+    d = ask_github(API + "/latest")
     tag = d.get("tag_name") if isinstance(d, dict) else None
     m = re.fullmatch(r"v?([0-9]{1,4}(?:\.[0-9]{1,4}){2})", tag if isinstance(tag, str) else "")
     if not m:
@@ -371,7 +378,145 @@ def watch_updates(current, enabled, found, log, first_s=30, sleep=time.sleep):
         sleep(3600)
 
 
+def download_update(version, suffix, folder, progress=lambda percent: None):
+    """Downloads one file of a release and compares it with GitHub's checksum; returns its path.
+
+    Raises OSError or ValueError; a file that doesn't match is deleted."""
+    name = f"astral-pins-{version}-{suffix}"
+    rel = ask_github(f"{API}/tags/v{version}")
+    assets = rel.get("assets") if isinstance(rel, dict) else None
+    digest = next((a.get("digest") for a in assets or [] if a.get("name") == name), None)
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest or ""):
+        raise ValueError(f"GitHub names no checksum for {name}")
+    path, seen, n = os.path.join(folder, name), hashlib.sha256(), 0
+    req = urllib.request.Request(f"{DOWNLOAD}/v{version}/{name}",
+                                 headers={"User-Agent": "astral-pins"})
+    with urllib.request.urlopen(req, timeout=30) as r, open(path, "wb") as f:
+        size = int(r.headers.get("Content-Length") or 0)
+        while block := r.read(1 << 18):
+            n += len(block)
+            if n > MAX_DOWNLOAD:
+                raise ValueError(f"{name} is too large")
+            seen.update(block)
+            f.write(block)
+            progress(min(100, n * 100 // size) if size else 0)
+    if "sha256:" + seen.hexdigest() != digest:
+        os.remove(path)
+        raise ValueError(f"{name} is damaged: its checksum is wrong")
+    return path
+
+
 # --- end of updates
+
+
+# --- installing an update
+BIN = os.path.expanduser("~/.local/bin")
+UNITS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                     "systemd/user")
+SERVICES = ("astral-pins", "astral-pins-tray", "astral-pins-phone")
+UPDATE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                          "astral-pins", "update")
+
+
+def self_installed():
+    """Only a copy put there by install.sh can replace itself."""
+    return os.path.realpath(__file__) == os.path.realpath(os.path.join(BIN, "astral-pins-tray"))
+
+
+def prepare_update(version):
+    """Downloads and checks the new version. Changes nothing that is in use."""
+    shutil.rmtree(UPDATE_DIR, ignore_errors=True)
+    os.makedirs(UPDATE_DIR, mode=0o700)
+    path = download_update(version, "linux.tar.gz", UPDATE_DIR)
+    with tarfile.open(path) as t:
+        t.extractall(UPDATE_DIR, filter="data")
+    new = os.path.join(UPDATE_DIR, f"astral-pins-{version}")
+    for name in ("astral-pins-tray", "astral_phone.py"):
+        with open(os.path.join(new, name), encoding="utf-8") as f:
+            compile(f.read(), name, "exec")
+    said = subprocess.run([sys.executable, os.path.join(new, "astral-pins"), "--version"],
+                          capture_output=True, text=True, timeout=20).stdout.strip()
+    if said != f"astral-pins {version}" or not os.path.exists(os.path.join(new, "install.sh")):
+        raise ValueError(f"the download isn't version {version}")
+    shutil.copy2(os.path.realpath(__file__), os.path.join(UPDATE_DIR, "updater.py"))
+
+
+def launch_update(version):
+    """Runs apply_update() outside of this service, which gets restarted."""
+    subprocess.run(["systemd-run", "--user", "--collect", "--quiet",
+                    f"--unit=astral-pins-update-{os.getpid()}", sys.executable,
+                    os.path.join(UPDATE_DIR, "updater.py"), "--apply-update", version],
+                   check=True, timeout=20)
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True)
+
+
+def running(services):
+    """Main process of each service; None unless all are running."""
+    pids = [systemctl("show", "-p", "MainPID", "--value", s + ".service").stdout.strip()
+            for s in services]
+    return pids if all(p not in ("", "0") for p in pids) else None
+
+
+def apply_update(version, settle_s=8):
+    """Installs the prepared version. If it doesn't keep running, puts the old one back."""
+    files = [os.path.join(BIN, s) for s in SERVICES] \
+        + [os.path.join(UNITS, s + ".service") for s in SERVICES]
+    backup = os.path.join(UPDATE_DIR, "backup")
+    os.makedirs(backup, exist_ok=True)
+    before = [s for s in SERVICES if running([s])]
+    old_pids = running(before)
+    for f in files:
+        if os.path.exists(f):
+            shutil.copy2(f, backup)
+    r = subprocess.run(["bash", os.path.join(UPDATE_DIR, f"astral-pins-{version}", "install.sh")])
+    ok = r.returncode == 0
+    if ok:
+        pids = running(before)
+        time.sleep(settle_s)                        # a program that crashes gets a new process
+        ok = pids is not None and running(before) == pids and not set(pids) & set(old_pids or ())
+    if ok:
+        log(f"version {version} is installed and running")
+        text = f"astral-pins {version} is installed", "It is running and watching the connector."
+    else:
+        log(f"version {version} doesn't run; putting the old one back")
+        for f in files:
+            old = os.path.join(backup, os.path.basename(f))
+            if os.path.exists(old):
+                shutil.copy2(old, f + ".tmp")
+                os.replace(f + ".tmp", f)
+            elif os.path.exists(f):
+                os.remove(f)
+        systemctl("daemon-reload")
+        systemctl("reset-failed", *(s + ".service" for s in before))
+        systemctl("restart", *(s + ".service" for s in before))
+        text = (f"astral-pins {version} could not be installed",
+                "Your previous version is back and running.")
+    subprocess.run(["notify-send", "-a", "astral-pins", *text])
+    shutil.rmtree(UPDATE_DIR, ignore_errors=True)
+    return ok
+
+
+def notify(title, body, action=None, chosen=None):
+    """A desktop notification, optionally with a button that calls chosen()."""
+    def done(p, res):
+        try:
+            _, out, _ = p.communicate_utf8_finish(res)
+        except GLib.Error as e:
+            return log(f"notify-send: {e.message}")
+        if action and p.get_successful():
+            if (out or "").strip() == "go":
+                chosen()
+        elif action:
+            notify(title, body)                     # an old notify-send without buttons
+    try:
+        Gio.Subprocess.new(["notify-send", "-a", "astral-pins",
+                            *(["-A", f"go={action}"] if action else []), title, body],
+                           Gio.SubprocessFlags.STDOUT_PIPE).communicate_utf8_async(None, None, done)
+    except GLib.Error as e:
+        log(f"notify-send: {e.message}")
 
 
 class Phone:
@@ -507,9 +652,19 @@ class PhoneOffer(Gtk.Window):
         return False
 
 
-class IntervalDialog(Gtk.Window):
-    """Text field for the watchdog's measuring interval."""
+class SettingsDialog(Gtk.Window):
+    """What the watchdog reads from watch.json, and the update check."""
     CONFIG = os.path.join(os.path.dirname(CONFIG), "watch.json")
+    MIN_SPREAD_A, MAX_SPREAD_A, SPREAD_A = 1.0, 8.0, 3.0
+
+    @classmethod
+    def load_spread(cls):
+        try:
+            with open(cls.CONFIG) as f:
+                a = json.load(f)["max_spread_a"]
+            return max(cls.MIN_SPREAD_A, min(cls.MAX_SPREAD_A, float(a)))
+        except (OSError, ValueError, KeyError, TypeError):
+            return cls.SPREAD_A
 
     @classmethod
     def load(cls):
@@ -521,7 +676,7 @@ class IntervalDialog(Gtk.Window):
 
     def __init__(self, app, win):
         self.win = win
-        super().__init__(application=app, title="Measuring interval", resizable=False,
+        super().__init__(application=app, title="astral-pins settings", resizable=False,
                          border_width=16, window_position=Gtk.WindowPosition.CENTER)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         row = Gtk.Box(spacing=8)
@@ -532,6 +687,15 @@ class IntervalDialog(Gtk.Window):
         row.add(self.field)
         row.add(Gtk.Label(label=f"ms  ({MIN_MS}–{MAX_MS})"))
         self.note = Gtk.Label(wrap=True, xalign=0, max_width_chars=52, width_chars=52)
+        row2 = Gtk.Box(spacing=8)
+        row2.add(Gtk.Label(label="Warn if two pins differ by"))
+        self.spread = Gtk.SpinButton.new_with_range(self.MIN_SPREAD_A, self.MAX_SPREAD_A, 0.5)
+        self.spread.set_digits(1)
+        self.spread.set_value(self.load_spread())
+        self.spread.set_activates_default(True)
+        row2.add(self.spread)
+        row2.add(Gtk.Label(label=f"A or more  ({self.MIN_SPREAD_A:g}–{self.MAX_SPREAD_A:g}, "
+                                 f"normally {self.SPREAD_A:g})"))
         self.updates = Gtk.CheckButton(label="Look for a new version once a day (asks github.com)",
                                        active=win.cfg.get("check_updates", True))
         buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
@@ -539,7 +703,7 @@ class IntervalDialog(Gtk.Window):
         cancel.connect("clicked", lambda *_: self.destroy())
         save.connect("clicked", self.save)
         buttons.add(cancel); buttons.add(save)
-        for w in (row, self.note, self.updates, buttons):
+        for w in (row, self.note, row2, self.updates, buttons):
             box.add(w)
         self.add(box)
         self.set_default(save)
@@ -558,13 +722,15 @@ class IntervalDialog(Gtk.Window):
 
     def save(self, *_):
         self.field.update()
+        self.spread.update()
         try:
             os.makedirs(os.path.dirname(self.CONFIG), exist_ok=True)
             with open(self.CONFIG + ".tmp", "w") as f:
-                json.dump({"interval_ms": self.field.get_value_as_int()}, f)
+                json.dump({"interval_ms": self.field.get_value_as_int(),
+                           "max_spread_a": round(self.spread.get_value(), 1)}, f)
             os.replace(self.CONFIG + ".tmp", self.CONFIG)
         except OSError as e:
-            log(f"can't save the interval: {e}")
+            log(f"can't save the settings: {e}")
         self.win.cfg["check_updates"] = self.updates.get_active()
         save_cfg(self.win.cfg)
         if not self.updates.get_active():
@@ -597,9 +763,10 @@ class Readout(Gtk.Window):
         self.hidden_at = 0.0
         self.phone = Phone(self.queue_draw)
         self.update = None        # number of a newer version
+        self.updating = False
         self.span = HISTORY_S     # time axis of the graphs, seconds
         self.mouse = None
-        self.interval_ms = IntervalDialog.load()
+        self.interval_ms = SettingsDialog.load()
         self.ncards = len(self.cards())
         self.set_size_request(self.W, self.H)
         self.set_resizable(False)
@@ -677,9 +844,9 @@ class Readout(Gtk.Window):
             self.dismiss("esc")
         return False
 
-    def edit_interval(self):
+    def edit_settings(self):
         self.dismiss("interval dialog")
-        IntervalDialog(self.get_application(), self).present()
+        SettingsDialog(self.get_application(), self).present()
 
     def open_releases(self):
         self.dismiss("update")
@@ -688,6 +855,69 @@ class Readout(Gtk.Window):
         except GLib.Error as e:
             log(f"can't open the browser: {e.message}")
 
+    def ask_update(self):
+        """The Update button of the popup."""
+        self.dismiss("update")
+        if not self_installed():
+            return self.open_releases()
+        d = Gtk.MessageDialog(application=self.get_application(), title="astral-pins",
+                              message_type=Gtk.MessageType.QUESTION,
+                              window_position=Gtk.WindowPosition.CENTER,
+                              text=f"Update astral-pins to {self.update}?",
+                              secondary_text=f"You have {__version__}. The new version is downloaded "
+                              "from github.com and installed, and astral-pins restarts. The connector "
+                              "isn't watched for a few seconds meanwhile.")
+        d.add_button("What's new", 1)
+        d.add_button("Later", Gtk.ResponseType.CANCEL)
+        d.add_button("Update now", Gtk.ResponseType.OK)
+        d.set_default_response(Gtk.ResponseType.OK)
+
+        def answered(d, r):
+            if r == 1:
+                return self.open_releases()
+            d.destroy()
+            if r == Gtk.ResponseType.OK:
+                self.start_update()
+        d.connect("response", answered)
+        d.show_all()
+
+    def alarmed(self):
+        return max(s.level() for s in self.sources) > 0
+
+    def start_update(self):
+        version = self.update
+        if self.updating or not version:
+            return
+        if not self_installed():
+            return self.open_releases()
+        if self.alarmed():
+            return notify("Not updating now", "There is an alert about the connector. Look at that first.")
+        self.updating = True
+        self.queue_draw()
+        log(f"updating to {version}")
+
+        def work():
+            try:
+                prepare_update(version)
+                GLib.idle_add(ready)
+            except Exception as e:                  # whatever it is, the old version goes on
+                GLib.idle_add(failed, e)
+
+        def ready():
+            try:
+                if self.alarmed():                  # a countdown must not be interrupted
+                    raise ValueError("there is an alert about the connector")
+                launch_update(version)              # restarts this program
+            except (OSError, ValueError, subprocess.SubprocessError) as e:
+                failed(e)
+
+        def failed(e):
+            log(f"update failed: {e}")
+            self.updating = False
+            self.queue_draw()
+            notify("The update didn't work", f"Nothing was changed: {e}")
+        threading.Thread(target=work, daemon=True).start()
+
     def update_found(self, version):
         """A newer version, or None. Shown in the popup; announced once per version."""
         self.update = version if self.cfg.get("check_updates", True) else None
@@ -695,13 +925,9 @@ class Readout(Gtk.Window):
             self.cfg["update_seen"] = version
             save_cfg(self.cfg)
             log(f"version {version} is available")
-            try:
-                Gio.Subprocess.new(["notify-send", "-a", "astral-pins",
-                                    f"astral-pins {version} is available",
-                                    f"You have {__version__}. To get it, click the tray icon, "
-                                    "then Update."], Gio.SubprocessFlags.NONE)
-            except GLib.Error as e:
-                log(f"notify-send: {e.message}")
+            notify(f"astral-pins {version} is available",
+                   f"You have {__version__}. The update takes a few seconds.",
+                   "Update now", self.start_update)
         self.queue_draw()
         return False
 
@@ -763,7 +989,7 @@ class Readout(Gtk.Window):
             self.ncards = n
             if self.get_visible():
                 self.popup_at(*self.last_xy)
-        self.interval_ms = IntervalDialog.load()
+        self.interval_ms = SettingsDialog.load()
         if self.get_visible():
             self.phone.refresh()
             self.area.queue_draw()
@@ -815,10 +1041,12 @@ class Readout(Gtk.Window):
                         self.phone.toggle, None if on else GREEN)
         if not on:
             self.text(cr, x + 12, y + 13, self.phone.text(w > self.CW), 9, DIM)
-        x = self.button(cr, -(w - 16), y + 8, f"Every {self.interval_ms} ms", self.edit_interval)
+        x = self.button(cr, -(w - 16), y + 8, "Settings", self.edit_settings)
         if self.update:
-            self.button(cr, 8 - x, y + 8, f"Update to {self.update}" if w > self.CW else "Update",
-                        self.open_releases, BLUE)
+            text = "Updating…" if self.updating else \
+                f"Update to {self.update}" if w > self.CW else "Update"
+            self.button(cr, 8 - x, y + 8, text, self.ask_update if not self.updating
+                        else lambda: None, BLUE)
         if self.tip:
             self.draw_tip(cr, *self.tip)
 
@@ -911,7 +1139,7 @@ class Readout(Gtk.Window):
         # stats
         y = top + 6 * rh + 4
         spread = max(amps) - min(amps)
-        self.text(cr, 16, y, f"spread {spread:4.2f} A", 9, AMBER if spread >= 3 else DIM, mono=True)
+        self.text(cr, 16, y, f"spread {spread:4.2f} A", 9, AMBER if st.get("uneven") else DIM, mono=True)
         self.text(cr, w / 2, y, f"peak {max(src.peaks):4.2f} A", 9, DIM, mono=True, align="c")
         self.text(cr, w - 16, y, f"min {min(volts):6.3f} V", 9, DIM, mono=True, align="r")
 
@@ -1181,6 +1409,8 @@ class Tray:
 
 
 def main():
+    if sys.argv[1:2] == ["--apply-update"]:
+        sys.exit(not apply_update(sys.argv[2]))
     app = Gtk.Application(application_id="org.astralpins.Tray")
     holder = {}
 
