@@ -13,6 +13,7 @@ Usage:  astral-pins-phone              # serve (what the systemd user service ru
         astral-pins-phone --new-code   # replace it; paired phones must pair again
 """
 import argparse
+import hashlib
 import hmac
 import http.client
 import ipaddress
@@ -32,21 +33,27 @@ PROBE = b"astral-pins?"
 MAX_WRONG, BLOCK_S = 5, 60          # wrong codes per address before it has to wait
 MAX_CLIENTS = 16
 MIN_MS, MAX_MS, DEFAULT_MS = 100, 2000, 1000     # measuring interval
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 # --- updates (the same code in astral_phone.py and astral-pins-tray)
 RELEASES = "https://github.com/deckeu/astral-pins/releases/latest"
-LATEST = "https://api.github.com/repos/deckeu/astral-pins/releases/latest"
+DOWNLOAD = "https://github.com/deckeu/astral-pins/releases/download"
+API = "https://api.github.com/repos/deckeu/astral-pins/releases"
+MAX_DOWNLOAD = 300 << 20
+
+
+def ask_github(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "astral-pins",
+                                               "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.loads(r.read(1 << 20))
 
 
 def newer_version(current):
     """The number of the newest release if it is newer than current, else None.
 
     Raises OSError or ValueError if it can't be found out."""
-    req = urllib.request.Request(LATEST, headers={"User-Agent": "astral-pins",
-                                                  "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        d = json.loads(r.read(1 << 20))
+    d = ask_github(API + "/latest")
     tag = d.get("tag_name") if isinstance(d, dict) else None
     m = re.fullmatch(r"v?([0-9]{1,4}(?:\.[0-9]{1,4}){2})", tag if isinstance(tag, str) else "")
     if not m:
@@ -67,6 +74,34 @@ def watch_updates(current, enabled, found, log, first_s=30, sleep=time.sleep):
             except (OSError, ValueError, http.client.HTTPException) as e:
                 log(f"update check failed, trying again in an hour: {e}")
         sleep(3600)
+
+
+def download_update(version, suffix, folder, progress=lambda percent: None):
+    """Downloads one file of a release and compares it with GitHub's checksum; returns its path.
+
+    Raises OSError or ValueError; a file that doesn't match is deleted."""
+    name = f"astral-pins-{version}-{suffix}"
+    rel = ask_github(f"{API}/tags/v{version}")
+    assets = rel.get("assets") if isinstance(rel, dict) else None
+    digest = next((a.get("digest") for a in assets or [] if a.get("name") == name), None)
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest or ""):
+        raise ValueError(f"GitHub names no checksum for {name}")
+    path, seen, n = os.path.join(folder, name), hashlib.sha256(), 0
+    req = urllib.request.Request(f"{DOWNLOAD}/v{version}/{name}",
+                                 headers={"User-Agent": "astral-pins"})
+    with urllib.request.urlopen(req, timeout=30) as r, open(path, "wb") as f:
+        size = int(r.headers.get("Content-Length") or 0)
+        while block := r.read(1 << 18):
+            n += len(block)
+            if n > MAX_DOWNLOAD:
+                raise ValueError(f"{name} is too large")
+            seen.update(block)
+            f.write(block)
+            progress(min(100, n * 100 // size) if size else 0)
+    if "sha256:" + seen.hexdigest() != digest:
+        os.remove(path)
+        raise ValueError(f"{name} is damaged: its checksum is wrong")
+    return path
 
 
 # --- end of updates
@@ -306,7 +341,7 @@ def main():
             print("Apply it with: systemctl --user try-restart astral-pins-phone")
         return
     try:
-        server = PhoneServer(linux_sources, config, 8.5, 9.5, interval_ms=load_interval,
+        server = PhoneServer(linux_sources, config, 8.8, 9.2, interval_ms=load_interval,
                              log=lambda *a: print(*a, flush=True))
     except OSError as e:
         sys.exit(f"can't listen on port {PORT}: {e}")

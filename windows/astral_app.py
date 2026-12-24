@@ -7,17 +7,19 @@ import logging.handlers
 import math
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
 import time
+import zipfile
 from collections import deque
 from pathlib import Path
 
 from PySide6.QtCore import QLockFile, QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import (QAction, QColor, QCursor, QDesktopServices, QFont, QFontMetricsF, QGuiApplication, QIcon,
                            QPainter, QPainterPath, QPen, QPixmap)
-from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QMenu, QMessageBox,
+from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QDoubleSpinBox, QHBoxLayout, QLabel, QMenu, QMessageBox,
                                QPushButton, QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
 
 sys.path.insert(1, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -176,6 +178,7 @@ class Monitor(QObject):
         super().__init__()
         self.links, self.dry_run, self.interval = links, dry_run, interval
         self.alarm, self.lock = core.Alarm(), threading.Lock()
+        self.spread_a = core.SPREAD_A
         self.requests = queue.Queue()
         self.stop = threading.Event()
         self.shutting_down = False
@@ -188,6 +191,10 @@ class Monitor(QObject):
     def set_interval(self, ms):
         self.interval = ms / 1000
         log.info("measuring every %d ms", ms)
+
+    def set_spread(self, a):
+        self.spread_a = a
+        log.info("warning if two pins differ by %g A or more", a)
 
     def close(self):
         self.stop.set()
@@ -254,7 +261,7 @@ class Monitor(QObject):
                 missed |= link.dev is not None      # connected, but this sample failed
                 continue
             readings[key] = d
-            levels[key], reasons = core.assess(d["pins"], d.get("faults", ()))
+            levels[key], reasons = core.assess(d["pins"], d.get("faults", ()), self.spread_a)
             label = "WireView" if key == "wireview" else "GPU sensor"
             why += [f"{label}: {r}" for r in reasons]
 
@@ -466,6 +473,9 @@ class Readout(QWidget):
         self.links, self.hidden_at, self.anchor = [], 0.0, None
         self.phone = phone or Phone({}, print)
         self.update_to = None                       # number of a newer version
+        self.updating = ""                          # progress while it is being installed
+        self.on_update = self.open_releases
+        self.on_spread = lambda a: None
         self.on_interval = on_interval or (lambda ms: None)
         self.span, self.mouse, self.tip = HISTORY_S, None, None     # time axis, seconds
         self.setMouseTracking(True)
@@ -535,13 +545,16 @@ class Readout(QWidget):
         if ev.key() == Qt.Key_Escape:
             self.hide()
 
-    def edit_interval(self):
+    def edit_settings(self):
         self.hide()
-        dialog = IntervalDialog(self.phone.interval_ms())
+        dialog = SettingsDialog(self.phone.interval_ms(),
+                                core.valid_spread(self.settings.get("max_spread_a")))
         if dialog.exec():
             self.settings["interval_ms"] = dialog.field.value()
+            self.settings["max_spread_a"] = round(dialog.spread.value(), 1)
             save_settings(self.settings)
             self.on_interval(dialog.field.value())
+            self.on_spread(self.settings["max_spread_a"])
 
     def open_releases(self):
         self.hide()
@@ -589,11 +602,11 @@ class Readout(QWidget):
                         self.phone.toggle, None if on else GREEN)
         if not on:
             draw_text(p, x + 12, y + 13, self.phone.text(wide), 9, DIM)
-        x = self.button(p, -(self.width() - 16), y + 8, f"Every {self.phone.interval_ms()} ms",
-                        self.edit_interval)
+        x = self.button(p, -(self.width() - 16), y + 8, "Settings",
+                        self.edit_settings)
         if self.update_to:
-            self.button(p, 8 - x, y + 8, f"Update to {self.update_to}" if wide else "Update",
-                        self.open_releases, BLUE)
+            text = self.updating or (f"Update to {self.update_to}" if wide else "Update")
+            self.button(p, 8 - x, y + 8, text, self.on_update, BLUE)
         if self.tip:
             self.draw_tip(p, *self.tip)
         p.end()
@@ -660,7 +673,8 @@ class Readout(QWidget):
         # stats and device line
         spread = max(amps) - min(amps)
         draw_text(p, 16, 268, f"spread {spread:.2f} A", 9,
-                  AMBER if spread >= core.SPREAD_A else DIM, mono=True)
+                  AMBER if core.uneven(pins, core.valid_spread(
+                      self.settings.get("max_spread_a"))) else DIM, mono=True)
         draw_text(p, w / 2, 268, f"peak {max(src.peaks):.2f} A", 9, DIM, mono=True, align="c")
         draw_text(p, w - 16, 268, f"min {min(volts):.3f} V", 9, DIM, mono=True, align="r")
         if src.key == "wireview":
@@ -860,12 +874,10 @@ class PhoneOffer(QDialog):
             "the same network. The tray window shows the code, too.")
 
 
-class IntervalDialog(QDialog):
-    """Text field for the measuring interval."""
-
-    def __init__(self, ms):
+class SettingsDialog(QDialog):
+    def __init__(self, ms, spread_a):
         super().__init__(None, Qt.WindowStaysOnTopHint)
-        self.setWindowTitle("Measuring interval")
+        self.setWindowTitle("astral-pins settings")
         self.field = QSpinBox(minimum=astral_phone.MIN_MS, maximum=astral_phone.MAX_MS,
                               singleStep=50, value=ms, suffix=" ms")
         self.note = QLabel(wordWrap=True)
@@ -879,6 +891,12 @@ class IntervalDialog(QDialog):
         box.addWidget(QLabel(f"Measure every ({astral_phone.MIN_MS}–{astral_phone.MAX_MS} ms):"))
         box.addWidget(self.field)
         box.addWidget(self.note)
+        self.spread = QDoubleSpinBox(minimum=core.MIN_SPREAD_A, maximum=core.MAX_SPREAD_A,
+                                     singleStep=.5, decimals=1, value=spread_a, suffix=" A")
+        box.addWidget(QLabel(f"Warn if two pins differ by this much or more ({core.MIN_SPREAD_A:g}–"
+                             f"{core.MAX_SPREAD_A:g} A, normally {core.SPREAD_A:g}):"))
+        box.addWidget(self.spread)
+        box.addSpacing(8)
         box.addWidget(buttons)
         self.field.valueChanged.connect(self.advise)
         self.advise(ms)
@@ -906,8 +924,8 @@ class AlertDialog(QDialog):
         text = QLabel("<b>Abnormal current on the 12V-2x6 GPU power connector</b><br><br>"
                       + "<br>".join("• " + w for w in info["why"]) + "<br><br>"
                       + "<br>".join(rows)
-                      + "<br><br>A loose or damaged cable can cause this and may overheat the "
-                        "connector.<br>Shutting down closes all programs; unsaved work is lost.")
+                      + "<br><br>The connector may overheat. Close the game or other load, shut "
+                        "down, and check the connector and the cable.<br>Shutting down closes all programs; unsaved work is lost.")
         text.setWordWrap(True)
         text.setMinimumWidth(500)
         self.countdown = QLabel()
@@ -952,6 +970,181 @@ class AlertDialog(QDialog):
 
 
 # ------------------------------------------------------------------- tray ---
+UPDATE_DIR = DATA_DIR / "update"
+PARTS = ("_internal", "astral-pins.exe")        # what a release consists of
+
+
+def install_dir():
+    """The folder of this program if it can replace itself, else None."""
+    folder = Path(sys.executable).parent
+    if not (WINDOWS and getattr(sys, "frozen", False) and all((folder / p).exists() for p in PARTS)):
+        return None
+    probe = folder / "astral-pins.write-test"
+    try:
+        probe.write_bytes(b"")
+        probe.unlink()
+    except OSError:
+        return None                             # for example below Program Files
+    return folder
+
+
+def remove(path):
+    if path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def rename(a, b, patience=20.0):
+    """Windows keeps files of a program in use for a moment after it ended."""
+    end = time.monotonic() + patience
+    while True:
+        try:
+            return a.rename(b)
+        except OSError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(.3)
+
+
+def copy_new(source, target):
+    """Puts the new version next to the running one, without touching that."""
+    for part in PARTS:
+        remove(target / f"{part}.new")
+        if (source / part).is_dir():
+            shutil.copytree(source / part, target / f"{part}.new")
+        else:
+            shutil.copy2(source / part, target / f"{part}.new")
+
+
+def swap_in(target, patience=20.0):
+    """Old version -> *.old, *.new -> in use. Raises OSError with the old version in place."""
+    try:
+        for part in PARTS:
+            remove(target / f"{part}.old")
+            rename(target / part, target / f"{part}.old", patience)
+        for part in PARTS:
+            rename(target / f"{part}.new", target / part, patience)
+    except OSError:
+        swap_back(target, patience)
+        raise
+
+
+def swap_back(target, patience=20.0):
+    for part in PARTS:
+        if (target / f"{part}.old").exists():
+            if (target / part).exists():
+                rename(target / part, target / f"{part}.new", patience)
+            rename(target / f"{part}.old", target / part, patience)
+
+
+def clean_up(target):
+    for part in PARTS:
+        for end in (".old", ".new"):
+            remove(target / (part + end))
+    remove(UPDATE_DIR)
+
+
+def start(*command):
+    """Starts a copy of this program that is independent of the running one."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI")}
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    if WINDOWS:
+        import ctypes
+        ctypes.windll.kernel32.SetDllDirectoryW(None)   # it must load its own DLLs, not ours
+    return subprocess.Popen([str(c) for c in command], cwd=DATA_DIR, env=env)
+
+
+def wait_for(marker, process, seconds):
+    """True once the started program has written the marker; False if it ended or takes too long."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if marker.exists():
+            return True
+        if process.poll() is not None:
+            return False
+        time.sleep(.2)
+    return False
+
+
+def apply_update(target, version):
+    """Runs in the downloaded copy: replaces the program in target once that has ended.
+
+    If the new version doesn't come up there, the old one is put back and started."""
+    target = Path(target)
+    exe = target / "astral-pins.exe"
+    if core.__version__ != version or not all((target / p).exists() for p in PARTS):
+        log.error("update: wrong version or folder")
+        return 1
+    copy_new(Path(sys.executable).parent, target)
+    lock = QLockFile(str(DATA_DIR / "astral-pins.lock"))
+    lock.setStaleLockTime(0)
+    (UPDATE_DIR / "ready").touch()                  # the old version ends now
+    if not lock.tryLock(60000):
+        log.error("update: the old version is still running")
+        return 1
+    new = None
+    try:
+        swap_in(target)
+        lock.unlock()
+        new = start(exe, "--updated")
+        if wait_for(UPDATE_DIR / "running", new, 90):
+            log.info("update: version %s is running", version)
+            return 0
+        log.error("update: version %s doesn't run; putting the old one back", version)
+        if new.poll() is None:
+            new.kill()
+            new.wait(10)
+        swap_back(target)
+    except Exception:
+        log.exception("update failed")
+    lock.unlock()
+    start(exe, "--update-failed")
+    return 1
+
+
+class Updater(QObject):
+    """Downloads a new version, starts it as the installer and ends this program."""
+    progress = Signal(str)          # text for the button, "" when it's over
+    failed = Signal(str)
+    ready = Signal()                # the new version waits for this one to end
+
+    def __init__(self):
+        super().__init__()
+        self.installer = None
+
+    def start(self, version, target):
+        threading.Thread(target=self.work, args=(version, target), daemon=True).start()
+
+    def work(self, version, target):
+        try:
+            log.info("updating to %s", version)
+            self.progress.emit("Updating…")
+            remove(UPDATE_DIR)
+            UPDATE_DIR.mkdir(parents=True)
+            path = astral_phone.download_update(
+                version, "windows-x64.zip", str(UPDATE_DIR),
+                lambda percent: self.progress.emit(f"Updating {percent} %"))
+            self.progress.emit("Installing…")
+            with zipfile.ZipFile(path) as z:
+                z.extractall(UPDATE_DIR / "new")
+            os.remove(path)
+            self.installer = start(UPDATE_DIR / "new" / "astral-pins" / "astral-pins.exe",
+                                   "--apply-update", target, version)
+            if not wait_for(UPDATE_DIR / "ready", self.installer, 180):
+                self.cancel()
+                raise OSError("the new version doesn't start")
+            self.ready.emit()
+        except Exception as e:                      # whatever it is, the old version goes on
+            log.exception("update failed")
+            self.progress.emit("")
+            self.failed.emit(str(e))
+
+    def cancel(self):
+        if self.installer and self.installer.poll() is None:
+            self.installer.kill()
+
+
 RUN_KEY, RUN_NAME = r"Software\Microsoft\Windows\CurrentVersion\Run", "astral-pins"
 
 
@@ -990,13 +1183,15 @@ class Tray(QObject):
         self.readout = Readout([self.astral, self.wv], settings, monitor.requests.put, self.phone,
                                monitor.set_interval)
         monitor.set_interval(self.phone.interval_ms())
+        self.readout.on_spread = monitor.set_spread
+        monitor.set_spread(core.valid_spread(settings.get("max_spread_a")))
         self.redrawn = self.drawn = 0.0
         self.tray.activated.connect(self.on_activated)
 
         self.menu = QMenu()
         self.menu.addAction("Show readings", self.toggle)
         self.menu.addSeparator()
-        self.menu.addAction("Measuring interval…", self.readout.edit_interval)
+        self.menu.addAction("Settings…", self.readout.edit_settings)
         self.menu.addAction("Test alert (dry run)",
                             lambda: subprocess.Popen(self_command("--test-alert")))
         self.menu.addAction("Diagnostics…", lambda: show_diagnostics(monitor))
@@ -1022,6 +1217,14 @@ class Tray(QObject):
         self.tray.show()
         self.offer = None
         self.newest.connect(self.on_newest)
+        self.update_told = False                    # the last notification was about an update
+        self.tray.messageClicked.connect(lambda: self.update_told and self.ask_update())
+        self.readout.on_update = self.ask_update
+        self.updater = Updater()
+        self.updater.progress.connect(self.on_progress)
+        self.updater.failed.connect(lambda e: self.notify(
+            f"The update didn't work. Nothing was changed: {e}"))
+        self.updater.ready.connect(self.on_update_ready)
         threading.Thread(target=astral_phone.watch_updates, daemon=True, args=(
             astral_phone.__version__, lambda: settings.get("check_updates", True),
             self.newest.emit, log.info)).start()
@@ -1040,8 +1243,63 @@ class Tray(QObject):
             settings["update_seen"] = version
             save_settings(settings)
             self.tray.showMessage(f"astral-pins {version} is available",
-                                  f"You have {astral_phone.__version__}. To get it, click the "
-                                  "tray icon, then Update.", QSystemTrayIcon.Information, 15000)
+                                  f"You have {astral_phone.__version__}. Click here to update.",
+                                  QSystemTrayIcon.Information, 15000)
+            self.update_told = True
+
+    def on_progress(self, text):
+        self.readout.updating = text
+        self.readout.refresh()
+
+    def alarmed(self):
+        return self.dialog is not None or max(self.astral.level(), self.wv.level()) > 0
+
+    def ask_update(self):
+        version, target = self.readout.update_to, install_dir()
+        if not version or self.readout.updating:
+            return
+        if target is None:
+            return self.readout.open_releases()
+        self.readout.hide()
+        if self.alarmed():
+            return self.notify("Not updating now: there is an alert about the connector. "
+                               "Look at that first.")
+        box = QMessageBox(QMessageBox.Question, "astral-pins", f"Update astral-pins to {version}?")
+        box.setInformativeText(f"You have {astral_phone.__version__}. The new version is downloaded "
+                               "from github.com and installed, and astral-pins restarts. The connector "
+                               "isn't watched for a few seconds meanwhile.")
+        now = box.addButton("Update now", QMessageBox.AcceptRole)
+        news = box.addButton("What's new", QMessageBox.HelpRole)
+        box.addButton("Later", QMessageBox.RejectRole)
+        box.setDefaultButton(now)
+        box.exec()
+        if box.clickedButton() is news:
+            self.readout.open_releases()
+        elif box.clickedButton() is now and not self.readout.updating:
+            self.on_progress("Updating…")
+            self.updater.start(version, target)
+
+    def on_update_ready(self):
+        if self.alarmed():                          # a countdown must not be interrupted
+            self.updater.cancel()
+            self.on_progress("")
+            return self.notify("Update stopped: there is an alert about the connector.")
+        log.info("ending for the update")
+        self.app.quit()
+
+    def after_update(self, ok):
+        """In the first seconds after an update: tells the installer that this version works."""
+        if not ok:
+            self.notify("The update could not be installed. Your previous version is back and running.")
+        elif self.monitor.thread.is_alive():
+            (UPDATE_DIR / "running").touch()
+            self.tray.showMessage(f"astral-pins {astral_phone.__version__} is installed",
+                                  "It is running and watching the connector.",
+                                  QSystemTrayIcon.Information, 10000)
+        folder = install_dir()
+        if folder:                                  # once the installer has ended
+            QTimer.singleShot(15000, lambda: threading.Thread(
+                target=clean_up, args=(folder,), daemon=True).start())
 
     def offer_phone(self):
         if PhoneOffer.wanted(self.phone.settings):
@@ -1051,6 +1309,7 @@ class Tray(QObject):
             self.offer.activateWindow()
 
     def notify(self, msg):
+        self.update_told = False
         self.tray.showMessage("astral-pins", msg, QSystemTrayIcon.Warning, 15000)
 
     def on_autostart(self, on):
@@ -1143,6 +1402,9 @@ def main(argv=None):
                     help="show the alert with fake data; the shutdown is only a dry run")
     ap.add_argument("--smoke-test", action="store_true",
                     help="start, run for 5 seconds without alerts, and exit (used by CI)")
+    ap.add_argument("--apply-update", nargs=2, metavar=("FOLDER", "VERSION"), help=argparse.SUPPRESS)
+    ap.add_argument("--updated", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--update-failed", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -1150,6 +1412,8 @@ def main(argv=None):
                                                    encoding="utf-8", delay=True)
     logging.basicConfig(level=logging.INFO, handlers=[handler],
                         format="%(asctime)s %(levelname)s %(message)s")
+    if args.apply_update:
+        return apply_update(*args.apply_update)
     app = QApplication(sys.argv[:1])
     app.setApplicationName("astral-pins")
     app.setQuitOnLastWindowClosed(False)
@@ -1185,6 +1449,8 @@ def main(argv=None):
             QTimer.singleShot(5000, app.quit)
         else:
             QTimer.singleShot(0, tray.offer_phone)
+            if args.updated or args.update_failed:
+                QTimer.singleShot(3000, lambda: tray.after_update(args.updated))
     monitor.start()
     code = app.exec()
     if not args.test_alert:

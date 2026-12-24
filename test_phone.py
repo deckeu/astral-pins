@@ -174,3 +174,45 @@ def test_all_parts_have_the_same_version_and_update_code():
     a, b = (text[f][text[f].index("# --- updates"):text[f].index("# --- end of updates")]
             for f in ("astral-pins-tray", "astral_phone.py"))
     assert a == b
+
+
+def release(monkeypatch, data, digest=None, name="astral-pins-9.0.0-linux.tar.gz"):
+    import hashlib
+    import io
+    asked = []
+    info = {"assets": [{"name": name, "browser_download_url": "https://evil.example/x",
+                        "digest": digest or "sha256:" + hashlib.sha256(data).hexdigest()}]}
+
+    def urlopen(req, timeout):
+        asked.append(req.full_url)
+        body = json.dumps(info).encode() if "api.github.com" in req.full_url else data
+        r = io.BytesIO(body)
+        r.headers = {"Content-Length": str(len(body))}
+        return r
+    monkeypatch.setattr(ph.urllib.request, "urlopen", urlopen)
+    return asked
+
+
+def test_download_is_checked(monkeypatch, tmp_path):
+    data, percent = b"x" * 700_000, []
+    asked = release(monkeypatch, data)
+    path = ph.download_update("9.0.0", "linux.tar.gz", str(tmp_path), percent.append)
+    assert open(path, "rb").read() == data and percent == sorted(percent) and percent[-1] == 100
+    assert all(u.startswith(("https://api.github.com/repos/deckeu/astral-pins/",
+                             "https://github.com/deckeu/astral-pins/")) for u in asked)
+
+
+@pytest.mark.parametrize("kw", [{"digest": "sha256:" + "0" * 64}, {"digest": "md5:1"},
+                                {"name": "other.zip"}])
+def test_damaged_or_unknown_download_is_refused(monkeypatch, tmp_path, kw):
+    release(monkeypatch, b"data", **kw)
+    with pytest.raises(ValueError):
+        ph.download_update("9.0.0", "linux.tar.gz", str(tmp_path))
+    assert not list(tmp_path.iterdir())
+
+
+def test_endless_download_is_stopped(monkeypatch, tmp_path):
+    release(monkeypatch, b"x" * 1_000_000)
+    monkeypatch.setattr(ph, "MAX_DOWNLOAD", 500_000)
+    with pytest.raises(ValueError):
+        ph.download_update("9.0.0", "linux.tar.gz", str(tmp_path))

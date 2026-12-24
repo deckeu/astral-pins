@@ -5,13 +5,15 @@ The limits and the WireView frame layout match the Linux version (../astral-pins
 """
 import struct
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 # ----------------------------------------------------------------- limits ---
-WARN_A, LIMIT_A = 8.5, 9.5     # 12V-2x6 pins are rated ~9.5 A
+# 600 W is 50 A, so 8.3 A per pin is normal at full load. The contacts are rated 9.2-9.5 A,
+# depending on maker and revision: the lower figure is the limit.
+WARN_A, LIMIT_A = 8.8, 9.2
 SUSTAIN, SUSTAIN_S = 3, 1.8    # abnormal for this many samples and seconds before alerting
-SPREAD_A = 3.0                 # max-min pin spread considered abnormal ...
-SPREAD_MIN_TOTAL_A = 15.0      # ... but only when the card is actually loaded
+SPREAD_A = 3.0         # warn if the highest and the lowest pin are this far apart (adjustable) ...
+MIN_SPREAD_A, MAX_SPREAD_A = 1.0, 8.0   # ... within these limits
 VSAG_V = 11.4                  # pin voltage below this under load = bad contact
 VSAG_MIN_TOTAL_A = 10.0
 REALERT_S = 300                # after "Ignore", stay quiet this long
@@ -81,10 +83,29 @@ def decode_wireview(raw):
 
 
 # -------------------------------------------------------------- assessment ---
-def assess(pins, faults=()):
+def valid_spread(a):
+    """The user's maximum difference between two pins; anything unusable means the default."""
+    if type(a) not in (int, float) or a != a:
+        return SPREAD_A
+    return max(MIN_SPREAD_A, min(MAX_SPREAD_A, a))
+
+
+def uneven(pins, spread_a=SPREAD_A):
+    """Names the pin that stands out if two pins differ by spread_a or more, else None."""
+    amps = [a for *_, a in pins]
+    diff, total = max(amps) - min(amps), sum(amps)
+    if round(diff, 3) < spread_a:
+        return None
+    rest = lambda a: (total - a) / (len(amps) - 1)      # noqa: E731 - average of the others
+    p, _, a = max(pins, key=lambda pin: abs(pin[2] - rest(pin[2])))
+    return (f"uneven load: {diff:.2f} A between the highest and the lowest pin (limit {spread_a:g} A); "
+            f"pin {p} carries {a:.2f} A, the others {rest(a):.2f} A on average")
+
+
+def assess(pins, faults=(), spread_a=SPREAD_A):
     """Return (level, reasons). level: 0 ok, 1 warning, 2 critical."""
     amps = [a for *_, a in pins]
-    total, spread = sum(amps), max(amps) - min(amps)
+    total = sum(amps)
     level, why = 0, []
     for p, v, a in pins:
         if a >= LIMIT_A:
@@ -96,9 +117,10 @@ def assess(pins, faults=()):
         if total >= VSAG_MIN_TOTAL_A and v < VSAG_V:
             level = max(level, 1)
             why.append(f"pin {p} voltage down to {v:.2f} V")
-    if total >= SPREAD_MIN_TOTAL_A and spread >= SPREAD_A:
+    odd = uneven(pins, spread_a)
+    if odd:
         level = max(level, 1)
-        why.append(f"uneven load: {spread:.2f} A between highest and lowest pin")
+        why += [odd, "probably a bad contact, a pin not fully inserted or a damaged cable"]
     for f in faults:
         level = max(level, 1)
         why.append(f"device fault: {f}")

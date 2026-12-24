@@ -67,7 +67,7 @@ if [ "$SYSTEM" = 1 ]; then
   sudo udevadm trigger --subsystem-match=i2c-dev --subsystem-match=tty
 fi
 
-echo "Installing for $USER"
+echo "Installing for ${USER:-$(id -un)}"
 install -Dm755 astral-pins "$BIN/astral-pins"
 ok "$BIN/astral-pins"
 install -Dm644 systemd/astral-pins.service "$UNITS/astral-pins.service"

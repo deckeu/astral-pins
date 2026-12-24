@@ -15,9 +15,9 @@ plus optional **Thermal Grizzly WireView Pro II** support.
 
   | Condition | Level |
   |---|---|
-  | any pin ≥ 9.5 A | critical |
-  | any pin ≥ 8.5 A | warning |
-  | max−min pin spread ≥ 3 A while total ≥ 15 A | warning |
+  | any pin ≥ 9.2 A (lower end of the contacts' 9.2–9.5 A rating) | critical |
+  | any pin ≥ 8.8 A (8.3 A is normal at 600 W) | warning |
+  | highest and lowest pin differ by ≥ 3 A (adjustable from 1 to 8 A) | warning |
   | a pin below 11.4 V while total ≥ 10 A | warning |
   | WireView device fault flag set | warning |
 
@@ -25,7 +25,7 @@ plus optional **Thermal Grizzly WireView Pro II** support.
   **critical** alert powers the PC off after **30 s** if the problem is still present.
 - **Tray icon** (StatusNotifierItem): six live bars, one per pin; colored border on
   alerts. Left-click opens a popup *anchored to the icon* (Wayland layer-shell) with
-  per-device cards: total power, per-pin bars with peaks and 8.5/9.5 A marks,
+  per-device cards: total power, per-pin bars with peaks and 8.8/9.2 A marks,
   voltages, power history, and optional per-pin graphs.
 - **WireView Pro II** (USB): second card with per-pin current/voltage, totals,
   temperature probes, PSU power limit, fault flags, and a button to cycle the
@@ -84,8 +84,8 @@ Thresholds are constants at the top of the watchdog section in `astral-pins`.
 The popup's graphs show the last 2 minutes. Point at a graph to read a single sample, turn
 the mouse wheel to change the time axis (up to an hour) and double-click to reset it.
 
-*Every 1000 ms* at the bottom right sets how often the PC measures, from 100 to 2000 ms. An
-alert needs about 2 s of abnormal readings at any setting. The Astral's sensor has a new value
+*Settings* at the bottom right sets how often the PC measures, from 100 to 2000 ms, and how far two
+pins may differ before you get a warning, from 1 to 8 A (normally 3 A). An alert needs about 2 s of abnormal readings at any setting. The Astral's sensor has a new value
 only twice a second, so it is read at most 5 times a second.
 
 Each point in a graph is the highest reading of its slice of time (one second in the 2-minute
@@ -100,10 +100,18 @@ slice of time. If one area is thicker than the others, that pin carries more tha
 ## Updates
 
 The PC programs and the Android app ask GitHub once a day for the number of the newest version.
-If there is a newer one, you get one notification (on the phone, a message) and an *Update* button
-that opens the download page. Nothing is installed by itself, and nothing about you or your
-readings is sent. To turn it off: on Linux in the window behind *Every 1000 ms*, on Windows in the
-tray menu, on Android in *Settings*.
+If there is a newer one, you get one notification (on the phone, a message) and an *Update* button.
+
+- **Linux and Windows** update themselves once you confirm: the new version is downloaded from
+  GitHub, compared with the checksum GitHub names for it, installed and started. The connector isn't
+  watched for a few seconds meanwhile, so it doesn't start during an alert. If the new version
+  doesn't run, the previous one is put back. Settings are kept. Changes to the Linux system rules
+  (`--system`) still need `./install.sh --system`.
+- **Android**, and PC copies that can't replace themselves (for example in *Program Files*), open
+  the download page instead.
+
+Nothing is installed without your confirmation, and nothing about you or your readings is sent. To
+turn the check off: on Linux and Android in *Settings*, on Windows in the tray menu.
 
 ## Android app
 

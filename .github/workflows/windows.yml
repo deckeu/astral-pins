@@ -33,6 +33,45 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "exit code $($p.ExitCode)" }
           if (-not (Select-String "watchdog started" "$env:LOCALAPPDATA/astral-pins/astral-pins.log")) { throw "watchdog did not start" }
           if (Select-String "monitor error" "$env:LOCALAPPDATA/astral-pins/astral-pins.log") { throw "watchdog error" }
+      - name: Update an installed copy, and undo a broken update
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $data = "$env:LOCALAPPDATA/astral-pins"
+          $version = (Select-String '^__version__ = "(.+)"' astral_core.py).Matches[0].Groups[1].Value
+          function Running($folder) { Get-Process astral-pins -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$folder*" } }
+          function WaitFor($what, $seconds, $test) {
+            for ($i = 0; $i -lt $seconds * 2; $i++) { if (& $test) { return }; Start-Sleep -Milliseconds 500 }
+            Get-Content "$data/astral-pins.log" -Tail 40; throw "timeout: $what"
+          }
+          foreach ($case in "good", "broken") {
+            "=== $case"
+            $target = "$env:RUNNER_TEMP\$case folder"
+            Copy-Item -Recurse dist/astral-pins $target
+            Set-Content "$target\_internal\old.txt" "old"           # tells the old version from the new one
+            Set-Content "$target\mine.txt" "mine"
+            $old = Start-Process "$target\astral-pins.exe" -PassThru
+            Start-Sleep 5
+            Remove-Item -Recurse -Force "$data/update" -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory "$data/update/new" | Out-Null
+            Copy-Item -Recurse dist/astral-pins "$data/update/new/astral-pins"
+            $setup = Start-Process "$data/update/new/astral-pins/astral-pins.exe" -PassThru -ArgumentList "--apply-update", "`"$target`"", $version
+            WaitFor "installer ready" 90 { Test-Path "$data/update/ready" }
+            if ($old.HasExited) { throw "the old version ended too early" }
+            if ($case -eq "broken") { Remove-Item "$target\_internal.new\base_library.zip" }
+            $old.Kill()
+            WaitFor "installer finished" 130 { $setup.HasExited }
+            WaitFor "program running" 20 { Running $target }
+            WaitFor "clean-up" 60 { -not (Test-Path "$data/update") -and -not (Test-Path "$target\_internal.old") -and -not (Test-Path "$target\_internal.new") }
+            $isOld = Test-Path "$target\_internal\old.txt"
+            if ($isOld -ne ($case -eq "broken")) { throw "wrong version in place" }
+            if (-not (Running $target)) { throw "not running" }
+            if (-not (Test-Path "$target\mine.txt")) { throw "removed a file of the user" }
+            Running $target | Stop-Process -Force
+            Start-Sleep 2
+            "ok"
+          }
+          Get-Content "$data/astral-pins.log" | Select-String "update"
       - uses: actions/upload-artifact@v7
         with:
           name: astral-pins-windows
