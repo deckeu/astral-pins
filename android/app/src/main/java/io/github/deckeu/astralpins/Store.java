@@ -49,6 +49,15 @@ final class Store {
         ms = Math.max(MIN_MS, Math.min(MAX_MS, ms));
         if (ms != pcMs()) p.edit().putInt("pc_ms", ms).apply();
     }
+    boolean updates() { return p.getBoolean("updates", true); }
+    void updates(boolean on) { p.edit().putBoolean("updates", on).apply(); }
+    /** The newest version GitHub named, when it was asked, and the one already suggested. */
+    String latest() { return p.getString("latest", ""); }
+    void latest(String v) { p.edit().putString("latest", v).apply(); }
+    long askedAt() { return p.getLong("asked_at", 0); }
+    void askedAt(long t) { p.edit().putLong("asked_at", t).apply(); }
+    String suggested() { return p.getString("suggested", ""); }
+    void suggested(String v) { p.edit().putString("suggested", v).apply(); }
     boolean sound() { return p.getBoolean("sound", true); }
     void sound(boolean on) { p.edit().putBoolean("sound", on).apply(); }
     /** One of DashView's views. */

@@ -1,6 +1,7 @@
 package io.github.deckeu.astralpins;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.media.AudioManager;
@@ -126,6 +127,22 @@ public class MainActivity extends Activity {
         poller = t;
         t.start();
         ui.post(tick);
+        Updates.check(this, store, this::suggestUpdate);
+        suggestUpdate();
+    }
+
+    /** Once per version, and never over an alarm. */
+    private void suggestUpdate() {
+        String v = Updates.available(this, store);
+        if (v == null || v.equals(store.suggested()) || poller == null || dash.level > 0) return;
+        store.suggested(v);
+        new AlertDialog.Builder(this)
+                .setTitle("Version " + v + " is available")
+                .setMessage("You have " + Updates.current(this) + ". Download the file ending in "
+                        + "“android.apk” and open it; this phone stays connected to your PC.\n\n"
+                        + "Update astral-pins on the PC, too.")
+                .setPositiveButton("Open download page", (d, w) -> Updates.open(this))
+                .setNegativeButton("Later", null).show();
     }
 
     @Override protected void onStop() {

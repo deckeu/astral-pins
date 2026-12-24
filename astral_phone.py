@@ -14,14 +14,17 @@ Usage:  astral-pins-phone              # serve (what the systemd user service ru
 """
 import argparse
 import hmac
+import http.client
 import ipaddress
 import json
 import os
+import re
 import secrets
 import socket
 import sys
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = 47125
@@ -29,6 +32,44 @@ PROBE = b"astral-pins?"
 MAX_WRONG, BLOCK_S = 5, 60          # wrong codes per address before it has to wait
 MAX_CLIENTS = 16
 MIN_MS, MAX_MS, DEFAULT_MS = 100, 2000, 1000     # measuring interval
+__version__ = "1.3.0"
+
+# --- updates (the same code in astral_phone.py and astral-pins-tray)
+RELEASES = "https://github.com/deckeu/astral-pins/releases/latest"
+LATEST = "https://api.github.com/repos/deckeu/astral-pins/releases/latest"
+
+
+def newer_version(current):
+    """The number of the newest release if it is newer than current, else None.
+
+    Raises OSError or ValueError if it can't be found out."""
+    req = urllib.request.Request(LATEST, headers={"User-Agent": "astral-pins",
+                                                  "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        d = json.loads(r.read(1 << 20))
+    tag = d.get("tag_name") if isinstance(d, dict) else None
+    m = re.fullmatch(r"v?([0-9]{1,4}(?:\.[0-9]{1,4}){2})", tag if isinstance(tag, str) else "")
+    if not m:
+        raise ValueError("no version number in the answer")
+    new, old = (tuple(map(int, v.split("."))) for v in (m[1], current))
+    return m[1] if new > old else None
+
+
+def watch_updates(current, enabled, found, log, first_s=30, sleep=time.sleep):
+    """Thread: asks once a day while enabled() and calls found(version or None)."""
+    sleep(first_s)
+    last = None
+    while True:
+        if enabled() and (last is None or time.time() - last >= 86400):
+            try:
+                found(newer_version(current))
+                last = time.time()
+            except (OSError, ValueError, http.client.HTTPException) as e:
+                log(f"update check failed, trying again in an hour: {e}")
+        sleep(3600)
+
+
+# --- end of updates
 
 
 def valid_ms(ms):
