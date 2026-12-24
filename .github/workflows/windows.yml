@@ -1,10 +1,10 @@
 name: Windows build
 on:
   pull_request:
-    paths: ["windows/**", ".github/workflows/windows.yml"]
+    paths: ["windows/**", "astral_phone.py", "test_phone.py", "astral-pins", ".github/workflows/windows.yml"]
   push:
     branches: [main]
-    paths: ["windows/**", ".github/workflows/windows.yml"]
+    paths: ["windows/**", "astral_phone.py", "test_phone.py", "astral-pins", ".github/workflows/windows.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -21,9 +21,9 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt pytest==9.2.0 pyinstaller==6.22.3
-      - run: python -m pytest -q
+      - run: python -m pytest -q . ../test_phone.py
       - name: Build
-        run: pyinstaller --noconfirm --windowed --name astral-pins astral_app.py
+        run: pyinstaller --noconfirm --windowed --name astral-pins --paths .. astral_app.py
       - name: Start the built program
         shell: pwsh
         run: |

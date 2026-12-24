@@ -8,7 +8,7 @@ It never touches the hardware itself. Left-click the icon to pop the readout up
 next to it (a layer-shell surface, so it can be placed at the icon on Wayland);
 click elsewhere, press Esc, or click the icon again to close it.
 """
-import json, math, os, sys, time
+import json, math, os, socket, sys, time
 from collections import deque
 
 import gi
@@ -36,8 +36,13 @@ def request_wv_screen(name):
         log(f"screen request failed: {e}")
 STALE_S = 5
 SCALE_A = 10.0          # full-scale of the pin bars
-HISTORY_S = 120
-__version__ = "1.0.0"
+HISTORY_S = 120         # default time axis of the graphs ...
+KEEP_S = 3600           # ... and the longest one when zoomed out
+KEEP = 7500             # samples kept: an hour at 1 s, 12 minutes at 100 ms
+REPEAT_S = 0.9          # a repeated value is stored only this often, so that graphs show
+                        # a line between two new values instead of steps
+GAP_S = 6               # nothing measured for this long: leave a gap in the graph
+__version__ = "1.1.0"
 
 GREEN, AMBER, RED, GREY = (0.30, 0.80, 0.40), (1.0, 0.70, 0.15), (0.95, 0.25, 0.25), (0.45, 0.45, 0.45)
 BG, PANEL, FG, DIM = (0.08, 0.09, 0.10), (0.14, 0.15, 0.17), (0.93, 0.94, 0.95), (0.55, 0.58, 0.62)
@@ -71,6 +76,93 @@ def log(*a):
     print(*a, file=sys.stderr, flush=True)
 
 
+MIN_MS, MAX_MS, DEFAULT_MS = 100, 2000, 1000     # measuring interval
+
+
+def valid_ms(ms):
+    """The measuring interval within its limits; the default if it isn't a number."""
+    return max(MIN_MS, min(MAX_MS, ms)) if type(ms) is int else DEFAULT_MS
+
+
+def interval_note(ms):
+    """Advice for the settings: (is it a warning, text)."""
+    if ms < 500:
+        return False, ("More detail for a WireView. The card's own sensor has a new value only "
+                       "twice a second, so it gains nothing below 500 ms.")
+    if ms > 1000:
+        return True, "Saves a little CPU time, but alerts come later."
+    return False, "No noticeable effect on performance."
+
+
+TOPS = (2, 4, 6, 8, 10, 12, 16, 20, 30, 60, 100, 200, 300, 400, 500, 600, 800, 1000, 2000)
+
+
+def ago(s):
+    """Label of a point on the time axis, s seconds back."""
+    if s < 120 and s != 60:
+        return f"−{s} s"
+    return f"−{s // 60} min" if s % 60 == 0 else f"−{s // 60}:{s % 60:02d} min"
+
+
+def unbroken(points, gap):
+    """Splits (x, y, seconds ago) points where nothing was measured for more than gap s."""
+    runs = []
+    for p in points:
+        if runs and runs[-1][-1][2] - p[2] <= gap:
+            runs[-1].append(p)
+        else:
+            runs.append([p])
+    return runs
+
+
+def slice_s(span):
+    """Seconds that share one point of a graph."""
+    return max(0.1, span / 120)
+
+
+def slices(samples, span):
+    """[(time, watts, pin amps)] -> [(seconds ago, watts, pin amps)] with one point per slice.
+
+    A point is the highest reading of its slice: always a measured value, and no peak is lost.
+    The slices are fixed in time; otherwise the line would change shape while it moves.
+    """
+    now, width, groups = samples[-1][0], slice_s(span), {}
+    for s in samples:
+        groups.setdefault(int(s[0] // width), []).append(s)
+
+    def point(ago, g):
+        return ago, max(s[1] for s in g), [max(p) for p in zip(*(s[2] for s in g))]
+    out = [point(now - sum(s[0] for s in g) / len(g), g) for g in groups.values()]
+    # The newest slice is still filling up; a full slice's worth keeps the line's end calm.
+    out[-1] = point(0.0, [s for s in samples if now - s[0] < width])
+    return out
+
+
+def settled(states, warn):
+    """One state to show for the readings of the last half second: their average, but the
+    highest reading of a pin that reached the warning level."""
+    if len(states) == 1:
+        return states[0]
+
+    def mean(v):
+        return sum(v) / len(v)
+    pins = []
+    for same in zip(*(s["pins"] for s in states)):
+        amps = [a for *_, a in same]
+        pins.append((same[0][0], mean([v for _, v, _ in same]),
+                     max(amps) if max(amps) >= warn else mean(amps)))
+    new = {**states[-1], "pins": pins}
+    for k in ("total_w", "total_a"):
+        if k in new:
+            new[k] = mean([s[k] for s in states])
+    return new
+
+
+def axis_top(values):
+    hi = max(values, default=0)
+    return next((t for t in TOPS if t >= hi * 1.03), hi or 1)
+
+
 def pin_color(a, warn, limit):
     return RED if a >= limit else AMBER if a >= warn else GREEN
 
@@ -99,33 +191,53 @@ class Source:
         self.key, self.path = key, path
         self.st = None
         self.seen = False
+        self.view, self.view_t, self.recent = None, 0.0, []     # what the popup shows
         self.peaks = [0.0] * 6
-        self.history = deque(maxlen=HISTORY_S)
-        self.pin_hist = deque(maxlen=HISTORY_S)
+        self.times = deque(maxlen=KEEP)        # one entry per sample in each
+        self.history = deque(maxlen=KEEP)
+        self.pin_hist = deque(maxlen=KEEP)
 
     def refresh(self):
+        old = self.st
         self.st = read_state(self.path)
-        if has_data(self.st):
+        if has_data(self.st) and not (old and old["ts"] == self.st["ts"]):
             self.seen = True
             amps = [a for *_, a in self.st["pins"]]
             self.peaks = [max(p, a) for p, a in zip(self.peaks, amps)]
+            now = time.monotonic()
+            self.recent.append(self.st)
+            if self.view is None or now - self.view_t >= 0.45 or \
+                    self.st.get("level") != self.view.get("level"):
+                self.view, self.view_t, self.recent = settled(self.recent, self.st["warn_a"]), now, []
+            if self.pin_hist and amps == self.pin_hist[-1] and now - self.times[-1] < REPEAT_S:
+                return
+            self.times.append(now)
             self.history.append(self.total_w())
             self.pin_hist.append(amps)
 
     def reset_peaks(self):
         self.peaks = [a for *_, a in self.st["pins"]] if has_data(self.st) else [0.0] * 6
 
+    def visible(self, span):
+        """The last span seconds, as slices()."""
+        now, out = self.times[-1], []
+        for s in zip(reversed(self.times), reversed(self.history), reversed(self.pin_hist)):
+            if now - s[0] > span + slice_s(span):       # the oldest slice must be whole
+                break
+            out.append(s)
+        return slices(out[::-1], span)
+
     def level(self):
         return self.st.get("level", 0) if has_data(self.st) else 0
 
-    def total_w(self):
-        st = self.st
+    def total_w(self, st=None):
+        st = st or self.st
         if "total_w" in st:
             return st["total_w"]
         return sum(v * a for _, v, a in st["pins"])
 
-    def total_a(self):
-        st = self.st
+    def total_a(self, st=None):
+        st = st or self.st
         return st.get("total_a", sum(a for *_, a in st["pins"]))
 
     # text shown on the card
@@ -203,14 +315,206 @@ def save_cfg(cfg):
         pass
 
 
+class Phone:
+    """Switches the astral-pins-phone service, which the Android app connects to."""
+    UNIT = "astral-pins-phone.service"
+    CONFIG = os.path.join(os.path.dirname(CONFIG), "phone.json")
+
+    def __init__(self, changed):
+        self.changed, self.state, self.busy = changed, "unknown", False
+
+    def _systemctl(self, args, done):
+        def finished(proc, res):
+            try:
+                _, out, err = proc.communicate_utf8_finish(res)
+            except GLib.Error as e:
+                out, err = "", e.message
+            done((out or "").strip(), (err or "").strip())
+        try:
+            Gio.Subprocess.new(["systemctl", "--user", *args],
+                               Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_PIPE
+                               ).communicate_utf8_async(None, None, finished)
+        except GLib.Error as e:
+            done("", e.message)
+
+    def refresh(self):
+        def done(out, err):
+            state = out or "unknown"
+            if state != self.state:
+                self.state = state
+                self.changed()
+        self._systemctl(["is-active", self.UNIT], done)
+
+    def toggle(self):
+        if self.busy:
+            return
+        self.busy = True
+
+        def done(out, err):
+            self.busy = False
+            if err:
+                log(f"phone service: {err}")
+            self.refresh()
+        self._systemctl(["disable" if self.on() else "enable", "--now", "--quiet", self.UNIT],
+                        done)
+
+    def on(self):
+        return self.state in ("active", "activating")
+
+    def text(self, wide):
+        """What to show next to the button."""
+        if not self.on():
+            return "See these readings on your phone or tablet" if wide else ""
+        try:
+            with open(self.CONFIG) as f:
+                code = json.load(f)["code"]
+        except (OSError, ValueError, KeyError):
+            return "Phone app: starting…"
+        host = f"Phone app is on  ·  {socket.gethostname()}  ·  " if wide else ""
+        return f"{host}Code {code[:4]} {code[4:]}"
+
+
+class PhoneOffer(Gtk.Window):
+    """Asked once, on the first launch: connect a phone? Then shows how."""
+    APP_URL = "https://github.com/deckeu/astral-pins/releases/latest"
+
+    @staticmethod
+    def wanted(cfg):
+        return not cfg.get("phone_asked") and not os.path.exists(Phone.CONFIG)
+
+    def __init__(self, app, phone, cfg):
+        super().__init__(application=app, title="astral-pins", resizable=False, border_width=20,
+                         window_position=Gtk.WindowPosition.CENTER)
+        self.phone, self.cfg, self.tries = phone, cfg, 0
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.head = Gtk.Label(xalign=0)
+        self.body = Gtk.Label(xalign=0, wrap=True, max_width_chars=54, width_chars=54)
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        self.no, self.yes = Gtk.Button(label="Not now"), Gtk.Button(label="Turn on phone app")
+        buttons.add(self.no); buttons.add(self.yes)
+        for w in (self.head, self.body, buttons):
+            box.add(w)
+        self.add(box)
+        self.say("See your readings on your phone?",
+                 "The free Android app shows the current of every pin next to you while you play. "
+                 "It is read-only and works in your own network.\n\n"
+                 "You can turn this on or off later: click the astral-pins icon in the system tray.")
+        self.no.connect("clicked", self.answered)
+        self.yes_id = self.yes.connect("clicked", self.turn_on)
+        self.connect("delete-event", self.answered)
+        self.show_all()
+
+    def say(self, head, body):
+        self.head.set_markup(f"<b><big>{GLib.markup_escape_text(head)}</big></b>")
+        self.body.set_markup(body)
+
+    def answered(self, *_):
+        self.cfg["phone_asked"] = True              # the popup's settings, which it saves too
+        save_cfg(self.cfg)
+        self.destroy()
+        return True
+
+    def turn_on(self, *_):
+        self.no.hide()
+        self.yes.set_sensitive(False)
+        if not self.phone.on():
+            self.phone.toggle()
+        self.say("Turning on…", "")
+        GLib.timeout_add(300, self.steps)
+
+    def steps(self):
+        """Waits for the service to start, then shows its code."""
+        self.phone.refresh()
+        text = self.phone.text(False)
+        self.tries += 1
+        if not text.startswith("Code") and self.tries < 30:
+            return True
+        self.yes.set_label("Done")
+        self.yes.set_sensitive(True)
+        self.yes.disconnect(self.yes_id)
+        self.yes.connect("clicked", self.answered)
+        if not text.startswith("Code"):
+            self.say("The phone app couldn't be turned on",
+                     "Try the button in the tray window. The reason is in the log:\n"
+                     "journalctl --user -u astral-pins-phone")
+            return False
+        self.say("Connect your phone",
+                 f'1.  On the phone, install the app from\n     <a href="{self.APP_URL}">'
+                 f'{self.APP_URL[8:]}</a>\n'
+                 f"2.  Open it and choose <b>{GLib.markup_escape_text(socket.gethostname())}</b>\n"
+                 f"3.  Enter the code <b>{text[5:]}</b>\n\n"
+                 "Phone and PC must be in the same network, and a firewall must allow port 47125. "
+                 "The tray window shows the code, too.")
+        return False
+
+
+class IntervalDialog(Gtk.Window):
+    """Text field for the watchdog's measuring interval."""
+    CONFIG = os.path.join(os.path.dirname(CONFIG), "watch.json")
+
+    @classmethod
+    def load(cls):
+        try:
+            with open(cls.CONFIG) as f:
+                return valid_ms(json.load(f)["interval_ms"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return DEFAULT_MS
+
+    def __init__(self, app):
+        super().__init__(application=app, title="Measuring interval", resizable=False,
+                         border_width=16, window_position=Gtk.WindowPosition.CENTER)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        row = Gtk.Box(spacing=8)
+        row.add(Gtk.Label(label="Measure every"))
+        self.field = Gtk.SpinButton.new_with_range(MIN_MS, MAX_MS, 50)
+        self.field.set_value(self.load())
+        self.field.set_activates_default(True)
+        row.add(self.field)
+        row.add(Gtk.Label(label=f"ms  ({MIN_MS}–{MAX_MS})"))
+        self.note = Gtk.Label(wrap=True, xalign=0, max_width_chars=52, width_chars=52)
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        cancel, save = Gtk.Button(label="Cancel"), Gtk.Button(label="Save", can_default=True)
+        cancel.connect("clicked", lambda *_: self.destroy())
+        save.connect("clicked", self.save)
+        buttons.add(cancel); buttons.add(save)
+        for w in (row, self.note, buttons):
+            box.add(w)
+        self.add(box)
+        self.set_default(save)
+        self.field.connect("changed", self.advise)       # while typing, too
+        self.advise()
+        self.show_all()
+
+    def advise(self, *_):
+        text = self.field.get_text()
+        ms = int(text) if text.isdecimal() else 0
+        if MIN_MS <= ms <= MAX_MS:
+            warning, note = interval_note(ms)
+        else:
+            warning, note = True, f"Enter a number from {MIN_MS} to {MAX_MS}."
+        self.note.set_text(("⚠ " if warning else "") + note)
+
+    def save(self, *_):
+        self.field.update()
+        try:
+            os.makedirs(os.path.dirname(self.CONFIG), exist_ok=True)
+            with open(self.CONFIG + ".tmp", "w") as f:
+                json.dump({"interval_ms": self.field.get_value_as_int()}, f)
+            os.replace(self.CONFIG + ".tmp", self.CONFIG)
+        except OSError as e:
+            log(f"can't save the interval: {e}")
+        self.destroy()
+
+
 class Readout(Gtk.Window):
-    CW, BASE_H, EXTRA_H = 400, 380, 236   # card width, base height, pin-graph section
+    CW, BASE_H, EXTRA_H = 400, 404, 290   # card width, base height, pin-graph section
+    FOOT_H = 42                           # phone app row
     RADIUS = 12
     GAP = 14             # distance from the click point / panel
 
     @property
     def H(self):
-        return self.BASE_H + (self.EXTRA_H if self.expanded else 0)
+        return self.BASE_H + (self.EXTRA_H if self.expanded else 0) + self.FOOT_H
 
     @property
     def W(self):
@@ -224,6 +528,10 @@ class Readout(Gtk.Window):
         self.rects = []           # clickable areas: (x, y, w, h, callback)
         self.last_xy = (0, 0)
         self.hidden_at = 0.0
+        self.phone = Phone(self.queue_draw)
+        self.span = HISTORY_S     # time axis of the graphs, seconds
+        self.mouse = None
+        self.interval_ms = IntervalDialog.load()
         self.ncards = len(self.cards())
         self.set_size_request(self.W, self.H)
         self.set_resizable(False)
@@ -242,7 +550,12 @@ class Readout(Gtk.Window):
         GtkLayerShell.set_anchor(self, GtkLayerShell.Edge.LEFT, True)
 
         self.area = Gtk.DrawingArea()
-        self.area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
+        self.area.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.POINTER_MOTION_MASK
+                             | Gdk.EventMask.LEAVE_NOTIFY_MASK | Gdk.EventMask.SCROLL_MASK
+                             | Gdk.EventMask.SMOOTH_SCROLL_MASK)
+        self.area.connect("motion-notify-event", lambda w, ev: self.hover((ev.x, ev.y)))
+        self.area.connect("leave-notify-event", lambda *_: self.hover(None))
+        self.area.connect("scroll-event", self.on_scroll)
         self.area.connect("draw", lambda w, cr: self.draw(
             cr, w.get_allocated_width(), w.get_allocated_height()))
         self.area.connect("button-press-event", self.on_press)
@@ -280,6 +593,7 @@ class Readout(Gtk.Window):
         GtkLayerShell.set_margin(self, GtkLayerShell.Edge.TOP, int(top))
         log(f"popup at click ({x},{y}) monitor {mon.get_model()} -> margin ({left},{top})"
             f" size {W}x{H}")
+        self.phone.refresh()
         self.show_all()
         self.present()
 
@@ -295,7 +609,32 @@ class Readout(Gtk.Window):
             self.dismiss("esc")
         return False
 
+    def edit_interval(self):
+        self.dismiss("interval dialog")
+        IntervalDialog(self.get_application()).present()
+
+    def hover(self, pos):
+        self.mouse = pos
+        self.area.queue_draw()
+        return False
+
+    def on_scroll(self, w, ev):
+        """The mouse wheel changes the time axis; a double click resets it."""
+        if ev.direction == Gdk.ScrollDirection.SMOOTH:
+            dy = ev.get_scroll_deltas()[2]
+        else:
+            dy = {Gdk.ScrollDirection.UP: -1, Gdk.ScrollDirection.DOWN: 1}.get(ev.direction, 0)
+        self.span = max(10, min(KEEP_S, self.span * 1.25 ** dy))
+        self.area.queue_draw()
+        return True
+
     def on_press(self, w, ev):
+        if ev.type != Gdk.EventType.BUTTON_PRESS:
+            if ev.type == Gdk.EventType._2BUTTON_PRESS and not any(
+                    x <= ev.x <= x + rw and y <= ev.y <= y + rh for x, y, rw, rh, _ in self.rects):
+                self.span = HISTORY_S
+                self.area.queue_draw()
+            return True
         for x, y, rw, rh, cb in self.rects:
             if x <= ev.x <= x + rw and y <= ev.y <= y + rh:
                 cb()
@@ -327,7 +666,9 @@ class Readout(Gtk.Window):
             self.ncards = n
             if self.get_visible():
                 self.popup_at(*self.last_xy)
+        self.interval_ms = IntervalDialog.load()
         if self.get_visible():
+            self.phone.refresh()
             self.area.queue_draw()
 
     # --- drawing -----------------------------------------------------------
@@ -357,7 +698,7 @@ class Readout(Gtk.Window):
         cr.set_source_rgba(1, 1, 1, 0.12)
         cr.set_line_width(1)
         cr.stroke()
-        self.rects = []
+        self.rects, self.tip = [], None
         for i, src in enumerate(self.cards()):
             x0 = i * self.CW
             if i:
@@ -367,6 +708,53 @@ class Readout(Gtk.Window):
             cr.translate(x0, 0)
             self.draw_card(cr, src, self.CW, h, x0, first=(i == 0))
             cr.restore()
+        y = h - self.FOOT_H
+        cr.set_source_rgb(*BG); cr.rectangle(1, y, w - 2, self.FOOT_H - self.RADIUS); cr.fill()
+        cr.set_source_rgba(1, 1, 1, 0.10); cr.rectangle(16, y, w - 32, 1); cr.fill()
+        x, on = 16, self.phone.on()
+        if on:
+            x += 12 + self.text(cr, x, y + 13, self.phone.text(w > self.CW), 9, FG, True)[0]
+        x = self.button(cr, x, y + 8, "Turn off" if on else "Turn on phone app",
+                        self.phone.toggle, None if on else GREEN)
+        if not on:
+            self.text(cr, x + 12, y + 13, self.phone.text(w > self.CW), 9, DIM)
+        self.button(cr, -(w - 16), y + 8, f"Every {self.interval_ms} ms", self.edit_interval)
+        if self.tip:
+            self.draw_tip(cr, *self.tip)
+
+    def draw_tip(self, cr, x, y, gh, py, s):
+        """Marks the hovered point; the label sits above its graph."""
+        cr.set_source_rgba(*FG, 0.8); cr.rectangle(x - 0.5, y, 1, gh); cr.fill()
+        cr.set_source_rgb(*FG); cr.arc(x, py, 3, 0, 2 * math.pi); cr.fill()
+        lay = PangoCairo.create_layout(cr)
+        lay.set_font_description(Pango.FontDescription("Sans Bold 9"))
+        lay.set_text(s, -1)
+        w, h = lay.get_pixel_size()
+        bx = max(4, min(x - w / 2 - 6, self.W - w - 16))
+        cr.rectangle(bx, y - h - 6, w + 12, h + 4); cr.fill()
+        cr.move_to(bx + 6, y - h - 4); cr.set_source_rgb(*BG)
+        PangoCairo.show_layout(cr, lay)
+
+    def button(self, cr, x, y, s, cb, color=None):
+        """A filled button with its left edge at x (or right edge at -x); returns its right edge."""
+        lay = PangoCairo.create_layout(cr)
+        lay.set_font_description(Pango.FontDescription("Sans Bold 9"))
+        lay.set_text(s, -1)
+        tw, th = lay.get_pixel_size()
+        w, h, r = tw + 24, 26, 6
+        x = -x - w if x < 0 else x
+        over = self.mouse and x <= self.mouse[0] <= x + w and y <= self.mouse[1] <= y + h
+        cr.new_sub_path()
+        for cx, cy, a0 in ((x + w - r, y + r, -90), (x + w - r, y + h - r, 0),
+                           (x + r, y + h - r, 90), (x + r, y + r, 180)):
+            cr.arc(cx, cy, r, math.radians(a0), math.radians(a0 + 90))
+        cr.close_path()
+        cr.set_source_rgb(*(min(1, c + (0.08 if over else 0)) for c in color or (0.22, 0.24, 0.27)))
+        cr.fill()
+        cr.move_to(x + 12, y + (h - th) / 2); cr.set_source_rgb(*(BG if color else FG))
+        PangoCairo.show_layout(cr, lay)
+        self.rects.append((x, y, w, h, cb))
+        return x + w
 
     def link(self, cr, x0, x, y, s, cb, color=DIM, align="l"):
         tw, th = self.text(cr, x, y, s, 9, color, align=align)
@@ -383,6 +771,7 @@ class Readout(Gtk.Window):
             self.text(cr, w / 2, hb / 2 - 30, big, 15, DIM, True, align="c")
             self.text(cr, w / 2, hb / 2 - 2, small, 9, DIM, align="c")
             return
+        st = src.view
         pins, warn, limit = st["pins"], st["warn_a"], st["limit_a"]
         amps = [a for *_, a in pins]
         volts = [v for _, v, _ in pins]
@@ -391,9 +780,9 @@ class Readout(Gtk.Window):
 
         # header
         self.text(cr, 16, 10, src.title(), 9, DIM)
-        self.text(cr, 16, 26, f"{src.total_w():5.0f}", 30, FG, True, mono=True)
+        self.text(cr, 16, 26, f"{src.total_w(st):5.0f}", 30, FG, True, mono=True)
         self.text(cr, 150, 46, "W", 14, DIM, True)
-        self.text(cr, w - 16, 28, f"{src.total_a():5.2f} A", 14, FG, True, mono=True, align="r")
+        self.text(cr, w - 16, 28, f"{src.total_a(st):5.2f} A", 14, FG, True, mono=True, align="r")
         chip, col = (("CRITICAL", RED) if lvl == 2 else ("WARNING", AMBER) if lvl == 1
                      else ("FAULT", AMBER) if faults else ("OK", GREEN))
         self.text(cr, w - 16, 52, chip, 10, col, True, align="r")
@@ -447,61 +836,67 @@ class Readout(Gtk.Window):
             label = f"▣ screen: {cur.capitalize()} ›" if cur else "▣ change screen ›"
             self.link(cr, x0, w / 2 - 40, hb - 24, label, self.next_wv_screen,
                       FG if cur else DIM)
-        cr.set_source_rgb(*PANEL); cr.rectangle(16, gy, w - 32, gh); cr.fill()
-        if len(src.history) > 1:
-            hi = max(max(src.history), 50)
-            n = src.history.maxlen
-            cr.set_source_rgb(*GREEN); cr.set_line_width(1.5)
-            for k, val in enumerate(src.history):
-                x = 16 + (w - 32) * (n - len(src.history) + k) / (n - 1)
-                yy = gy + gh - 3 - (gh - 6) * val / hi
-                (cr.move_to if k == 0 else cr.line_to)(x, yy)
-            cr.stroke()
-            self.text(cr, 20, gy + 2, f"{hi:.0f} W", 7, DIM)
-            self.text(cr, w - 20, gy + gh - 14, f"{HISTORY_S}s", 7, DIM, align="r")
+        data = src.visible(self.span)
+        self.graph(cr, x0, 16, gy, w - 32, gh, [(t, v) for t, v, _ in data],
+                   axis_top([50] + [v for _, v, _ in data]), "W", GREEN)
 
         if self.expanded:
-            self.draw_pin_graphs(cr, src, w, hb, warn, limit)
+            self.draw_pin_graphs(cr, src, w, hb, warn, limit, x0)
 
-    def draw_pin_graphs(self, cr, src, w, y0, warn, limit):
+    def draw_pin_graphs(self, cr, src, w, y0, warn, limit, x0):
         """2x3 grid of per-pin current history, all on one shared scale."""
         cr.set_source_rgba(1, 1, 1, 0.10)
         cr.rectangle(16, y0, w - 32, 1); cr.fill()
-        hist = src.pin_hist
+        data = src.visible(self.span)
         labels = [p for p, *_ in src.st["pins"]]
-        n = hist.maxlen
-        hi = max([max(s) for s in hist] + [2.0]) * 1.2
-        hi = min(math.ceil(hi), SCALE_A + 1)
+        top = axis_top([2.0] + [a for *_, amps in data for a in amps])
         col_gap, cw = 12, (w - 32 - 12) / 2
-        ch = (self.EXTRA_H - 16) / 3
+        ch = (self.EXTRA_H - 14) / 3
         for i in range(6):
             cx = 16 + (i % 2) * (cw + col_gap)
             cy = y0 + 10 + (i // 2) * ch
-            gy, gh = cy + 18, ch - 26
-            cur = hist[-1][i] if hist else 0.0
-            col = pin_color(max((s[i] for s in hist), default=0), warn, limit)
+            cur = src.view["pins"][i][2]
             self.text(cr, cx, cy, f"P{labels[i]}", 9, DIM, True)
             self.text(cr, cx + 26, cy - 1, f"{cur:5.2f} A", 10, pin_color(cur, warn, limit),
                       True, mono=True)
-            self.text(cr, cx + cw, cy + 1, f"pk {src.peaks[i]:4.2f}", 8, DIM, mono=True, align="r")
-            cr.set_source_rgb(*PANEL); cr.rectangle(cx, gy, cw, gh); cr.fill()
-            for mark, mc in ((warn, AMBER), (limit, RED)):
-                if mark <= hi:
-                    my = gy + gh - gh * mark / hi
-                    cr.set_source_rgba(*mc, 0.6); cr.rectangle(cx, my, cw, 1); cr.fill()
-            if len(hist) > 1:
-                pts = [(cx + cw * (n - len(hist) + k) / (n - 1), gy + gh - (gh - 2) * s[i] / hi)
-                       for k, s in enumerate(hist)]
-                cr.move_to(pts[0][0], gy + gh)
-                for px, py in pts:
-                    cr.line_to(px, py)
-                cr.line_to(pts[-1][0], gy + gh); cr.close_path()
-                cr.set_source_rgba(*col, 0.18); cr.fill()
-                for k, (px, py) in enumerate(pts):
-                    (cr.move_to if k == 0 else cr.line_to)(px, py)
-                cr.set_source_rgb(*col); cr.set_line_width(1.4); cr.stroke()
-        self.text(cr, w - 16, y0 + self.EXTRA_H - 14, f"0–{hi:.0f} A · {HISTORY_S}s", 7, DIM,
-                  align="r")
+            self.text(cr, cx + cw, cy + 1, f"max {src.peaks[i]:4.2f}", 8, DIM, mono=True, align="r")
+            points = [(t, amps[i]) for t, _, amps in data]
+            self.graph(cr, x0, cx, cy + 18, cw, ch - 22, points, top, "A",
+                       pin_color(max(v for _, v in points), warn, limit), (warn, limit))
+
+    def graph(self, cr, x0, x, y, w, h, points, top, unit, col, marks=()):
+        """(seconds ago, value) points with a value axis, a time axis and the hovered reading."""
+        gx, gw, gh = x + 32, w - 32, h - 13
+        cr.set_source_rgb(*PANEL); cr.rectangle(gx, y, gw, gh); cr.fill()
+        for i in range(3):
+            ly = y + gh * i / 2
+            cr.set_source_rgba(1, 1, 1, 0.13); cr.rectangle(gx, ly, gw, 1); cr.fill()
+            self.text(cr, gx - 4, ly - (0, 6, 11)[i], f"{top * (2 - i) / 2:g} {unit}", 7, DIM,
+                      align="r")
+        cr.set_source_rgba(1, 1, 1, 0.13); cr.rectangle(gx + gw / 2, y, 1, gh); cr.fill()
+        span = max(10, round(self.span / 10) * 10)
+        for tx, s, al in ((gx, ago(span), "l"), (gx + gw / 2, ago(span // 2), "c"),
+                          (gx + gw, "now", "r")):
+            self.text(cr, tx, y + gh + 1, s, 7, DIM, align=al)
+        for mark, mc in zip(marks, (AMBER, RED)):
+            if mark < top:
+                cr.set_source_rgba(*mc, 0.6); cr.rectangle(gx, y + gh - gh * mark / top, gw, 1)
+                cr.fill()
+        spots = [(gx + gw - gw * t / span, y + gh - (gh - 1) * min(1, v / top), t, v)
+                 for t, v in points if t <= span]
+        for run in unbroken(spots, max(GAP_S, 1.6 * slice_s(span))):
+            cr.move_to(*run[0][:2])
+            for s in run[1:]:
+                cr.line_to(*s[:2])
+        cr.set_source_rgb(*col); cr.set_line_width(1.4); cr.stroke()
+        if self.mouse and spots:
+            mx, my = self.mouse[0] - x0, self.mouse[1]
+            if gx <= mx <= gx + gw and y <= my <= y + gh:
+                px, py, t, v = min(spots, key=lambda s: abs(s[0] - mx))
+                when = "now" if t < 0.5 else f"{t:.0f} s ago" if t < 119.5 else \
+                    f"{round(t) // 60} min {round(t) % 60} s ago"
+                self.tip = (x0 + px, y, gh, py,
+                            f"{v:.2f} A  {when}" if unit == "A" else f"{v:.0f} W  {when}")
 
 
 # ----------------------------------------------------------------- tray -----
@@ -525,8 +920,23 @@ class Tray:
         Gio.bus_own_name_on_connection(self.bus, self.name, Gio.BusNameOwnerFlags.NONE, None, None)
         Gio.bus_watch_name_on_connection(self.bus, "org.kde.StatusNotifierWatcher",
                                          Gio.BusNameWatcherFlags.NONE, self.register, None)
+        self.drawn = 0.0
         self.tick()
+        self.sample()
         GLib.timeout_add_seconds(1, self.tick)
+        if PhoneOffer.wanted(self.win.cfg):
+            PhoneOffer(app, self.win.phone, self.win.cfg)
+
+    def sample(self):
+        """Picks up every reading for the graphs when measuring faster than once a second."""
+        if self.win.interval_ms < 1000:
+            self.astral.refresh()
+            self.wv.refresh()
+            if self.win.get_visible() and time.monotonic() - self.drawn >= 0.1:
+                self.drawn = time.monotonic()
+                self.win.area.queue_draw()
+        GLib.timeout_add(max(MIN_MS, min(1000, self.win.interval_ms)), self.sample)
+        return False
 
     def register(self, *_):
         self.bus.call("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",

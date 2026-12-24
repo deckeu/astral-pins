@@ -178,8 +178,10 @@ class Link:
     """Keeps one device connected. poll() returns a reading or None, and never raises."""
     MAX_FAILS = 3
 
-    def __init__(self, name, factory, retry_s):
-        self.name, self.factory, self.retry_s = name, factory, retry_s
+    def __init__(self, name, factory, retry_s, every_s=0):
+        """every_s: the device has no newer value sooner, so the last one is returned."""
+        self.name, self.factory, self.retry_s, self.every_s = name, factory, retry_s, every_s
+        self.last, self.last_t = None, 0.0
         self.dev, self.err, self.fails, self.next_try = None, "connecting", 0, 0.0
         self._logged = None
 
@@ -197,10 +199,14 @@ class Link:
                 self.dev = self.factory()
                 self.fails = 0
                 self._note(f"connected, {self.dev.model}")
-            d = self.dev.read()
+            now = time.monotonic()
+            if self.last is None or now - self.last_t >= self.every_s - 0.005:
+                self.last = self.dev.read()
+                self.last_t = now
             self.fails, self.err = 0, None
-            return d
+            return self.last
         except Exception as e:
+            self.last = None
             self.err = str(e)
             if self.dev is None:
                 self._note(f"unavailable, {e}")
@@ -212,7 +218,7 @@ class Link:
             return None
 
     def close(self):
-        dev, self.dev = self.dev, None
+        dev, self.dev, self.last = self.dev, None, None
         if dev is not None:
             try:
                 dev.close()

@@ -4,3 +4,7 @@ dist/
 build/
 *.spec
 .pytest_cache/
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/

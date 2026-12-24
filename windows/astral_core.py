@@ -9,7 +9,7 @@ __version__ = "1.1.0"
 
 # ----------------------------------------------------------------- limits ---
 WARN_A, LIMIT_A = 8.5, 9.5     # 12V-2x6 pins are rated ~9.5 A
-SUSTAIN = 3                    # consecutive bad samples before alerting
+SUSTAIN, SUSTAIN_S = 3, 1.8    # abnormal for this many samples and seconds before alerting
 SPREAD_A = 3.0                 # max-min pin spread considered abnormal ...
 SPREAD_MIN_TOTAL_A = 15.0      # ... but only when the card is actually loaded
 VSAG_V = 11.4                  # pin voltage below this under load = bad contact
@@ -114,16 +114,12 @@ class Alarm:
     """
 
     def __init__(self):
-        self.bad = self.crit = 0        # consecutive samples at >=1 / at 2
+        self.runs = {1: (0, 0.0), 2: (0, 0.0)}  # samples in a row at >= level, and since when
+        self.level = 0                  # current level once it has lasted
         self.shown = 0                  # level of the open alert, 0 = none
         self.quiet_until = {1: 0.0, 2: 0.0}
         self.countdown_from = None      # when the running countdown started
         self.last_crit = None
-
-    @property
-    def level(self):
-        """Current level once it has lasted SUSTAIN samples."""
-        return 2 if self.crit >= SUSTAIN else 1 if self.bad >= SUSTAIN else 0
 
     def seconds_left(self, now):
         if self.shown != 2 or self.countdown_from is None:
@@ -141,14 +137,18 @@ class Alarm:
         """level is 0-2, or None when no sensor could be read this time."""
         if level is None:
             return None                 # unknown: neither calm nor critical
-        self.bad = self.bad + 1 if level else 0
-        self.crit = self.crit + 1 if level == 2 else 0
+        lvl = 0
+        for k, (n, since) in self.runs.items():
+            n, since = (n + 1, since if n else now) if level >= k else (0, now)
+            self.runs[k] = n, since
+            if n >= SUSTAIN and now - since >= SUSTAIN_S:
+                lvl = k
+        self.level = lvl
         if level == 2:
             self.last_crit = now
         elif self.last_crit is not None and now - self.last_crit >= CALM_RESET_S:
             self.countdown_from = None  # calmed down: a later spike starts afresh
 
-        lvl = self.level
         if lvl > self.shown and now >= self.quiet_until[lvl]:
             self.shown = lvl
             self.countdown_from = now if lvl == 2 else None

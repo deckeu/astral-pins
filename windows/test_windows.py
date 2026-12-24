@@ -117,6 +117,24 @@ def test_missing_sample_is_neither_calm_nor_critical():
     assert run(core.Alarm(), [2, None, 2, None, 2]) == [(4, "show")]
 
 
+@pytest.mark.parametrize("ms", [16, 100, 250, 500, 1000, 2000])
+def test_timing_does_not_depend_on_the_interval(ms):
+    def feed(seconds):
+        a = core.Alarm()
+        n = int(seconds * 1000 / ms) + 1
+        return [(i * ms / 1000, act) for i in range(n) if (act := a.step(2, i * ms / 1000))]
+    assert feed(1.7) == []                          # a short spike, however many samples
+    (t1, a1), (t2, a2) = feed(38)[:2]
+    assert (a1, a2) == ("show", "shutdown") and 1.8 <= t1 <= 4 and 30 <= t2 - t1 <= 30 + ms / 1000
+
+
+def test_linux_watchdog_uses_the_same_alarm():
+    here = os.path.dirname(os.path.abspath(__file__))
+    mine = open(os.path.join(here, "astral_core.py"), encoding="utf-8").read()
+    linux = open(os.path.join(here, "..", "astral-pins"), encoding="utf-8").read()
+    assert mine[mine.index("class Alarm:"):].rstrip() + "\n" in linux
+
+
 # --------------------------------------------------------------- NVAPI ---
 def test_nvapi_request_layout():
     assert ctypes.sizeof(hw.NvI2cInfo) == 64
@@ -247,6 +265,23 @@ def test_link_survives_errors_and_reconnects():
     assert link.poll()
 
 
+def test_slow_sensor_is_not_read_more_often_than_useful(monkeypatch):
+    clock, reads = [100.0], []
+    monkeypatch.setattr(hw.time, "monotonic", lambda: clock[0])
+
+    class Dev:
+        model = "x"
+
+        def read(self):
+            reads.append(clock[0])
+            return {"n": len(reads)}
+    link = hw.Link("x", Dev, 0, every_s=.2)
+    for _ in range(63):                             # one second at 16 ms
+        assert link.poll()["n"] == len(reads)
+        clock[0] += .016
+    assert 5 <= len(reads) <= 6
+
+
 # ------------------------------------------------------------------ app ---
 @pytest.fixture(scope="module")
 def app():
@@ -279,19 +314,32 @@ def test_monitor_shuts_down_without_ui(app, monkeypatch):
     assert len(calls) == 1 and calls[0][0] == 32 and "pin 1 at 9.80 A" in calls[0][1]
 
 
-def test_failed_read_is_not_an_all_clear(app):
+def fake_clock(mod, monkeypatch, m):
+    """Makes every m.tick() one second later than the last."""
+    clock, tick = [0.0], m.tick
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock[0])
+
+    def later():
+        tick()
+        clock[0] += 1
+    m.tick = later
+
+
+def test_failed_read_is_not_an_all_clear(app, monkeypatch):
     mod, _ = app
     hot = (9.8, 2, 2, 2, 2, 2)
     m = mod.Monitor({"astral": Script([hot, None, hot, None, hot]),
                      "wireview": Script([(3,) * 6] * 5)}, dry_run=True)
+    fake_clock(mod, monkeypatch, m)
     for _ in range(5):
         m.tick()
     assert m.alarm.shown == 2
 
 
-def test_dialog_answers(app):
+def test_dialog_answers(app, monkeypatch):
     mod, _ = app
     m = mod.Monitor({"astral": Script([(9.8, 2, 2, 2, 2, 2)] * 5)}, dry_run=True)
+    fake_clock(mod, monkeypatch, m)
     infos = []
     m.alert.connect(infos.append)
     for _ in range(3):
@@ -304,3 +352,116 @@ def test_dialog_answers(app):
     d.shut_down()
     assert m.shutting_down
     d.close_quietly()
+
+
+def test_phone_switch(app, monkeypatch):
+    mod, _ = app
+    saved = []
+    monkeypatch.setattr(mod, "save_settings", lambda d: saved.append(dict(d)))
+    monkeypatch.setattr(mod.astral_phone.PhoneServer.__init__, "__defaults__",
+                        (0, *mod.astral_phone.PhoneServer.__init__.__defaults__[1:]))
+    ph = mod.Phone({}, print)
+    assert ph.server is None and "Code" not in ph.text()     # off by default
+    ph.toggle()
+    ph.states = {"astral": {"pins": pins(1, 1, 1, 1, 1, 9), "level": 1, "t": mod.time.monotonic(),
+                            "model": "ROG Astral TEST"}, "wireview": {"error": "not connected"}}
+    status, d = ph.server.answer("127.0.0.1", "/v1/state", "Bearer " + ph.server.code)
+    assert status == 200 and [s["title"] for s in d["sources"]] == ["ROG Astral TEST"]
+    assert d["sources"][0]["age"] < 1 and saved[-1]["phone_on"]
+    code = ph.server.code
+    ph.toggle()
+    assert ph.server is None and not saved[-1]["phone_on"] and saved[-1]["phone"]["code"] == code
+
+
+def test_interval_setting(app, monkeypatch):
+    mod, _ = app
+    monkeypatch.setattr(mod, "save_settings", lambda d: None)
+    assert [mod.Phone({"interval_ms": v}, print).interval_ms()
+            for v in (250, 5, 99999, "x", None, True)] == [250, 100, 2000, 1000, 1000, 1000]
+    d = mod.IntervalDialog(1000)
+    assert "⚠" not in d.note.text()
+    d.field.setValue(100)
+    assert "WireView" in d.note.text()
+    d.field.setValue(2000)
+    assert "⚠" in d.note.text()
+    d.field.setValue(1)
+    assert d.field.value() == 100
+
+
+def test_graph_keeps_peaks_of_many_samples(app):
+    mod, _ = app
+    s = mod.Source("astral")
+    for i in range(7000):
+        s.update({"pins": pins(*(9.7 if i == 3333 else 2,) * 6), "t": i * .016})
+    v = s.visible(120)
+    assert len(v) <= 122 and v[-1][0] == 0 and max(a[0] for *_, a in v) == 9.7
+
+
+def test_repeats_are_dropped_and_outages_stay_visible(app):
+    mod, _ = app
+    s = mod.Source("astral")
+    for i in list(range(100)) + list(range(200, 300)):      # 10 Hz, 10 s without readings
+        s.update({"pins": pins(*(1 + i // 5 * .01,) * 6), "t": i * .1})
+    assert len(s.times) == 40                               # a new value every 0.5 s
+    assert len(mod.unbroken([(0, 0, t) for t, *_ in s.visible(120)], mod.GAP_S)) == 2
+
+
+def test_both_popups_draw_alike():
+    here = os.path.dirname(os.path.abspath(__file__))
+    a, b = (open(os.path.join(here, f), encoding="utf-8").read()
+            for f in ("astral_app.py", "../astral-pins-tray"))
+    part = a[a.index("def slice_s("):a.index("def axis_top(")]
+    assert part in b
+
+
+def test_jitter_gives_steady_graphs_and_numbers(app):
+    mod, _ = app
+    s, shown = mod.Source("wireview"), []
+    for i in range(600):                                    # a minute at 10 Hz, +-10%
+        s.update({"pins": pins(*(4 + .4 * (-1) ** i,) * 6), "t": i * .1, "level": 0})
+        shown.append(s.view["pins"][0][2])
+    assert {a[0] for *_, a in s.visible(120)} == {4.4}       # a measured value, the highest
+    assert max(shown[10:]) - min(shown[10:]) < .2 and len(set(map(id, shown))) < 200
+
+
+def test_a_hot_pin_is_never_averaged_away(app):
+    mod, _ = app
+    s = mod.Source("wireview")
+    for i in range(40):
+        s.update({"pins": pins(9.6 if i == 33 else 4, 4, 4, 4, 4, 4), "t": i * .1, "level": 0})
+        if i >= 33 and s.view["pins"][0][2] == 9.6:
+            return
+    raise AssertionError("the peak was not shown")
+
+
+@pytest.mark.parametrize("span", [10, 120, 600, 3600])
+def test_line_is_unbroken_at_every_zoom(app, span):
+    mod, _ = app
+    s = mod.Source("astral")
+    for i in range(3700):
+        s.update({"pins": pins(*(1 + i % 7 * .1,) * 6), "t": float(i), "level": 0})
+    pts = [(0, 0, t) for t, *_ in s.visible(span)]
+    assert len(mod.unbroken(pts, max(mod.GAP_S, 1.6 * mod.slice_s(span)))) == 1
+
+
+@pytest.mark.parametrize("answer", ["yes", "no"])
+def test_phone_is_offered_once(app, monkeypatch, answer):
+    mod, _ = app
+    saved = []
+    monkeypatch.setattr(mod, "save_settings", lambda d: saved.append(dict(d)))
+    ph = mod.Phone({}, lambda msg: None)
+
+    class Server:
+        code, meta = "12345678", {"name": "PC<1>"}
+    monkeypatch.setattr(ph, "start", lambda: setattr(ph, "server", Server))
+    assert mod.PhoneOffer.wanted(ph.settings)
+    d = mod.PhoneOffer(ph)
+    if answer == "no":
+        d.no.click()
+        assert ph.server is None and not ph.settings.get("phone_on")
+    else:
+        d.yes.click()
+        assert ph.settings["phone_on"] and "1234 5678" in d.body.text()
+        assert "PC&lt;1&gt;" in d.body.text() and not ph.settings.get("phone_asked")
+        d.yes.click()
+    assert saved[-1]["phone_asked"] and not mod.PhoneOffer.wanted(ph.settings)
