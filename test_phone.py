@@ -110,3 +110,67 @@ def test_code_file(tmp_path, monkeypatch):
     assert new["code"] != old["code"] and new["id"] == old["id"] and ph.load_config() == new
     if os.name != "nt":
         assert os.stat(ph.CONFIG).st_mode & 0o777 == 0o600
+
+
+# ------------------------------------------------------------------ updates ---
+def answer(monkeypatch, body):
+    class R:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def read(self, n): return body
+    monkeypatch.setattr(ph.urllib.request, "urlopen", lambda req, timeout: R())
+
+
+@pytest.mark.parametrize("tag,new", [("v1.3.1", "1.3.1"), ("v1.10.0", "1.10.0"), ("2.0.0", "2.0.0"),
+                                     ("v1.3.0", None), ("v1.2.9", None)])
+def test_newer_version(monkeypatch, tag, new):
+    answer(monkeypatch, json.dumps({"tag_name": tag}).encode())
+    assert ph.newer_version("1.3.0") == new
+
+
+@pytest.mark.parametrize("body", [b"", b"<html>", b"[]", b"{}", b'{"tag_name": 5}',
+                                  b'{"tag_name": "v9.9.9; rm"}', b'{"tag_name": "nightly"}'])
+def test_strange_answers_are_no_update(monkeypatch, body):
+    answer(monkeypatch, body)
+    with pytest.raises(ValueError):
+        ph.newer_version("1.3.0")
+
+
+def test_checks_daily_retries_hourly_and_can_be_off(monkeypatch):
+    clock, asked, found, on = [1e9], [], [], [True]
+
+    class Stop(Exception):
+        pass
+
+    def sleep(s):
+        clock[0] += s
+        on[0] = not 3 * 86400 < clock[0] - 1e9 < 5 * 86400
+        if clock[0] > 1e9 + 7 * 86400:
+            raise Stop
+
+    def newer(current):
+        asked.append((clock[0] - 1e9) / 3600)
+        if len(asked) < 3:
+            raise OSError("offline")
+        return "9.0.0"
+    monkeypatch.setattr(ph.time, "time", lambda: clock[0])
+    monkeypatch.setattr(ph, "newer_version", newer)
+    with pytest.raises(Stop):
+        ph.watch_updates("1.3.0", lambda: on[0], found.append, lambda s: None, sleep=sleep)
+    assert [round(b - a) for a, b in zip(asked, asked[1:])][:3] == [1, 1, 24]
+    assert not [h for h in asked if 73 < h < 119] and 6 <= len(asked) <= 8
+
+
+def test_all_parts_have_the_same_version_and_update_code():
+    here = os.path.dirname(os.path.abspath(__file__))
+    text = {f: open(os.path.join(here, f), encoding="utf-8").read() for f in
+            ("astral-pins", "astral-pins-tray", "astral_phone.py", "android/app/build.gradle",
+             "CHANGELOG.md", "windows/astral_core.py")}
+    v = ph.__version__
+    assert all(f'__version__ = "{v}"' in text[f] for f in
+               ("astral-pins", "astral-pins-tray", "astral_phone.py", "windows/astral_core.py"))
+    assert f'versionName = "{v}"' in text["android/app/build.gradle"]
+    assert f"## {v} " in text["CHANGELOG.md"]
+    a, b = (text[f][text[f].index("# --- updates"):text[f].index("# --- end of updates")]
+            for f in ("astral-pins-tray", "astral_phone.py"))
+    assert a == b

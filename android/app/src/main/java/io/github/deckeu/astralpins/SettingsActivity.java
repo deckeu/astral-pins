@@ -104,6 +104,19 @@ public class SettingsActivity extends Activity {
                     })
                     .setNegativeButton("Cancel", null).show());
         }
+        Ui.text(col, "Version " + Updates.current(this), 18, Ui.FG, 28);
+        String newer = Updates.available(this, store);
+        if (newer != null)
+            Ui.button(col, "Get version " + newer, false, 8, v -> Updates.open(this));
+        Switch updates = new Switch(this);
+        updates.setText("Look for updates once a day");
+        updates.setTextSize(18);
+        updates.setMinHeight(Ui.dp(this, 56));
+        updates.setChecked(store.updates());
+        updates.setOnCheckedChangeListener((v, on) -> store.updates(on));
+        col.addView(updates, new LinearLayout.LayoutParams(-1, -2));
+        Ui.text(col, "Asks github.com for the newest version number. Nothing about you or your "
+                + "readings is sent.", 14, Ui.DIM, 2);
         Ui.button(col, "Done", true, 28, v -> finish());
     }
 

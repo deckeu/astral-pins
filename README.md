@@ -97,6 +97,14 @@ use every reading.
 total in watts or amps. Every point is one single reading, the one with the highest total in its
 slice of time. If one area is thicker than the others, that pin carries more than its share.
 
+## Updates
+
+The PC programs and the Android app ask GitHub once a day for the number of the newest version.
+If there is a newer one, you get one notification (on the phone, a message) and an *Update* button
+that opens the download page. Nothing is installed by itself, and nothing about you or your
+readings is sent. To turn it off: on Linux in the window behind *Every 1000 ms*, on Windows in the
+tray menu, on Android in *Settings*.
+
 ## Android app
 
 Shows the readings on a phone or tablet next to you while you play, with the PC on Linux or

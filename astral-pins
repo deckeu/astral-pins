@@ -15,7 +15,7 @@ Usage:  astral-pins                 # live view, refresh every 1 s
 """
 import argparse, ctypes, fcntl, glob, json, os, struct, subprocess, sys, termios, time
 
-__version__ = "1.1.0"
+__version__ = "1.3.0"
 
 RUN_DIR = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
 STATE_FILE = os.path.join(RUN_DIR, "astral-pins.json")

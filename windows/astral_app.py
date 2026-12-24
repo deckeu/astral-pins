@@ -14,8 +14,8 @@ import time
 from collections import deque
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile, QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import (QAction, QColor, QCursor, QFont, QFontMetricsF, QGuiApplication, QIcon,
+from PySide6.QtCore import QLockFile, QObject, QPointF, QRect, QRectF, QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import (QAction, QColor, QCursor, QDesktopServices, QFont, QFontMetricsF, QGuiApplication, QIcon,
                            QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QApplication, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QMenu, QMessageBox,
                                QPushButton, QSpinBox, QSystemTrayIcon, QVBoxLayout, QWidget)
@@ -37,6 +37,7 @@ GAP_S = 6               # nothing measured for this long: leave a gap in the gra
 SCALE_A = 10.0                      # full scale of the pin bars
 
 GREEN, AMBER, RED, GREY = map(QColor, ("#4dcc66", "#ffb326", "#f24040", "#737373"))
+BLUE = QColor("#6babf2")
 BG, PANEL, FG, DIM = map(QColor, ("#14171a", "#24262b", "#edf0f2", "#8c949e"))
 
 
@@ -464,6 +465,7 @@ class Readout(QWidget):
         self.sources, self.settings, self.on_screen = sources, settings, on_screen
         self.links, self.hidden_at, self.anchor = [], 0.0, None
         self.phone = phone or Phone({}, print)
+        self.update_to = None                       # number of a newer version
         self.on_interval = on_interval or (lambda ms: None)
         self.span, self.mouse, self.tip = HISTORY_S, None, None     # time axis, seconds
         self.setMouseTracking(True)
@@ -541,6 +543,10 @@ class Readout(QWidget):
             save_settings(self.settings)
             self.on_interval(dialog.field.value())
 
+    def open_releases(self):
+        self.hide()
+        QDesktopServices.openUrl(QUrl(astral_phone.RELEASES))
+
     def toggle_section(self, name):
         self.settings["section"] = "" if self.shown() == name else name
         save_settings(self.settings)
@@ -583,14 +589,17 @@ class Readout(QWidget):
                         self.phone.toggle, None if on else GREEN)
         if not on:
             draw_text(p, x + 12, y + 13, self.phone.text(wide), 9, DIM)
-        self.button(p, -(self.width() - 16), y + 8, f"Every {self.phone.interval_ms()} ms",
-                    self.edit_interval)
+        x = self.button(p, -(self.width() - 16), y + 8, f"Every {self.phone.interval_ms()} ms",
+                        self.edit_interval)
+        if self.update_to:
+            self.button(p, 8 - x, y + 8, f"Update to {self.update_to}" if wide else "Update",
+                        self.open_releases, BLUE)
         if self.tip:
             self.draw_tip(p, *self.tip)
         p.end()
 
     def button(self, p, x, y, s, action, color=None):
-        """A filled button with its left edge at x (or right edge at -x); returns its right edge."""
+        """A filled button with its left edge at x (or right edge at -x); returns its other edge."""
         m = QFontMetricsF(font(9, True))
         w, h = m.horizontalAdvance(s) + 24, 26
         rect = QRectF(-x - w if x < 0 else x, y, w, h)
@@ -600,7 +609,7 @@ class Readout(QWidget):
         p.drawRoundedRect(rect, 6, 6)
         draw_text(p, rect.x() + 12, y + (h - m.height()) / 2, s, 9, BG if color else FG, True)
         self.links.append((rect, action))
-        return rect.right()
+        return rect.left() if x < 0 else rect.right()
 
     def link(self, p, x0, x, s, action, color=DIM, align="l", y=BASE_H - 24):
         left, w, h = draw_text(p, x, y, s, 9, color, align=align)
@@ -969,6 +978,8 @@ def set_autostart(on):
 
 
 class Tray(QObject):
+    newest = Signal(object)         # number of a newer version, or None
+
     def __init__(self, app, monitor):
         super().__init__()
         self.app, self.monitor, self.dialog, self.icon_key = app, monitor, None, None
@@ -995,6 +1006,10 @@ class Tray(QObject):
             auto.setChecked(autostart_enabled())
             auto.toggled.connect(self.on_autostart)
             self.menu.addAction(auto)
+        look = QAction("Look for updates once a day", self.menu, checkable=True)
+        look.setChecked(settings.get("check_updates", True))
+        look.toggled.connect(self.on_check_updates)
+        self.menu.addAction(look)
         self.menu.addSeparator()
         self.menu.addAction("Quit (stops the protection)", app.quit)
         self.tray.setContextMenu(self.menu)
@@ -1006,6 +1021,27 @@ class Tray(QObject):
         self.timer.start()
         self.tray.show()
         self.offer = None
+        self.newest.connect(self.on_newest)
+        threading.Thread(target=astral_phone.watch_updates, daemon=True, args=(
+            astral_phone.__version__, lambda: settings.get("check_updates", True),
+            self.newest.emit, log.info)).start()
+
+    def on_check_updates(self, on):
+        self.phone.settings["check_updates"] = on
+        save_settings(self.phone.settings)
+        if not on:
+            self.readout.update_to = None
+
+    def on_newest(self, version):
+        """Shown in the popup; announced once per version."""
+        settings = self.phone.settings
+        self.readout.update_to = version if settings.get("check_updates", True) else None
+        if self.readout.update_to and settings.get("update_seen") != version:
+            settings["update_seen"] = version
+            save_settings(settings)
+            self.tray.showMessage(f"astral-pins {version} is available",
+                                  f"You have {astral_phone.__version__}. To get it, click the "
+                                  "tray icon, then Update.", QSystemTrayIcon.Information, 15000)
 
     def offer_phone(self):
         if PhoneOffer.wanted(self.phone.settings):

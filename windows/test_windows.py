@@ -488,3 +488,22 @@ def test_old_setting_still_opens_the_pin_graphs(app):
     mod, _ = app
     assert mod.Readout([mod.Source("astral")], {"pin_graphs": True}, print).shown() == "pins"
     assert mod.Readout([mod.Source("astral")], {}, print).shown() == ""
+
+
+def test_update_is_announced_once_and_stays_in_the_popup(app, monkeypatch):
+    mod, _ = app
+    monkeypatch.setattr(mod, "save_settings", lambda d: None)
+    monkeypatch.setattr(mod.astral_phone, "watch_updates", lambda *a: None)
+    monkeypatch.setattr(mod, "load_settings", lambda: {})
+    monitor = mod.Monitor({}, dry_run=True)
+    tray, shown = mod.Tray(mod.QApplication.instance(), monitor), []
+    monkeypatch.setattr(tray.tray, "showMessage", lambda *a: shown.append(a[0]))
+    for v in ("9.0.0", "9.0.0", "9.1.0"):
+        tray.on_newest(v)
+    assert len(shown) == 2 and tray.readout.update_to == "9.1.0"
+    tray.on_check_updates(False)
+    assert tray.readout.update_to is None
+    tray.on_newest("9.2.0")
+    assert len(shown) == 2 and tray.readout.update_to is None
+    tray.timer.stop()
+    tray.tray.hide()

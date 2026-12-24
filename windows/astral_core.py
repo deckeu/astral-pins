@@ -5,7 +5,7 @@ The limits and the WireView frame layout match the Linux version (../astral-pins
 """
 import struct
 
-__version__ = "1.1.0"
+__version__ = "1.3.0"
 
 # ----------------------------------------------------------------- limits ---
 WARN_A, LIMIT_A = 8.5, 9.5     # 12V-2x6 pins are rated ~9.5 A

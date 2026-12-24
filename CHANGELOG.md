@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.0 — 2026-12-24
+
+- Looks for a new version once a day and suggests the update: in the popups, as one notification
+  per version, and in the Android app. It only opens the download page, and can be turned off.
+- Fixed (Linux): the programs of 1.2.0 called themselves 1.1.0.
+
 ## 1.2.0 — 2026-12-24
 
 - Stacked graph in the popups and the Android app: every pin in its own colour, adding up to the

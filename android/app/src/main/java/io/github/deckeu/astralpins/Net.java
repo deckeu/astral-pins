@@ -16,7 +16,7 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.Set;
 
-/** The two requests understood by astral_phone.py. No Android classes, so it can be tested on a PC. */
+/** The two requests understood by astral_phone.py, and the one for updates. No Android classes, so it can be tested on a PC. */
 final class Net {
     static final int PORT = 47125;
     private static final byte[] PROBE = "astral-pins?".getBytes(StandardCharsets.US_ASCII);
@@ -73,11 +73,24 @@ final class Net {
     static Reply state(String host, int port, String code) throws IOException {
         HttpURLConnection c = (HttpURLConnection)
                 new URL("http", host, port, "/v1/state").openConnection();
-        c.setConnectTimeout(3000);
-        c.setReadTimeout(3000);
+        c.setRequestProperty("Authorization", "Bearer " + code);
+        return get(c, 3000);
+    }
+
+    /** GitHub's description of the newest release. */
+    static Reply latestRelease() throws IOException {
+        HttpURLConnection c = (HttpURLConnection)
+                new URL("https://api.github.com/repos/deckeu/astral-pins/releases/latest").openConnection();
+        c.setRequestProperty("User-Agent", "astral-pins");
+        c.setRequestProperty("Accept", "application/vnd.github+json");
+        return get(c, 10_000);
+    }
+
+    private static Reply get(HttpURLConnection c, int timeoutMs) throws IOException {
+        c.setConnectTimeout(timeoutMs);
+        c.setReadTimeout(timeoutMs);
         c.setUseCaches(false);
         c.setInstanceFollowRedirects(false);
-        c.setRequestProperty("Authorization", "Bearer " + code);
         int status = c.getResponseCode();
         try (InputStream in = status < 400 ? c.getInputStream() : c.getErrorStream()) {
             ByteArrayOutputStream out = new ByteArrayOutputStream();

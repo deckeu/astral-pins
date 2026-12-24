@@ -8,7 +8,7 @@ It never touches the hardware itself. Left-click the icon to pop the readout up
 next to it (a layer-shell surface, so it can be placed at the icon on Wayland);
 click elsewhere, press Esc, or click the icon again to close it.
 """
-import json, math, os, socket, sys, time
+import http.client, json, math, os, re, socket, sys, threading, time, urllib.request
 from collections import deque
 
 import gi
@@ -42,9 +42,10 @@ KEEP = 7500             # samples kept: an hour at 1 s, 12 minutes at 100 ms
 REPEAT_S = 0.9          # a repeated value is stored only this often, so that graphs show
                         # a line between two new values instead of steps
 GAP_S = 6               # nothing measured for this long: leave a gap in the graph
-__version__ = "1.1.0"
+__version__ = "1.3.0"
 
 GREEN, AMBER, RED, GREY = (0.30, 0.80, 0.40), (1.0, 0.70, 0.15), (0.95, 0.25, 0.25), (0.45, 0.45, 0.45)
+BLUE = (0.42, 0.67, 0.95)
 BG, PANEL, FG, DIM = (0.08, 0.09, 0.10), (0.14, 0.15, 0.17), (0.93, 0.94, 0.95), (0.55, 0.58, 0.62)
 
 SNI_XML = """
@@ -335,6 +336,44 @@ def save_cfg(cfg):
         pass
 
 
+# --- updates (the same code in astral_phone.py and astral-pins-tray)
+RELEASES = "https://github.com/deckeu/astral-pins/releases/latest"
+LATEST = "https://api.github.com/repos/deckeu/astral-pins/releases/latest"
+
+
+def newer_version(current):
+    """The number of the newest release if it is newer than current, else None.
+
+    Raises OSError or ValueError if it can't be found out."""
+    req = urllib.request.Request(LATEST, headers={"User-Agent": "astral-pins",
+                                                  "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        d = json.loads(r.read(1 << 20))
+    tag = d.get("tag_name") if isinstance(d, dict) else None
+    m = re.fullmatch(r"v?([0-9]{1,4}(?:\.[0-9]{1,4}){2})", tag if isinstance(tag, str) else "")
+    if not m:
+        raise ValueError("no version number in the answer")
+    new, old = (tuple(map(int, v.split("."))) for v in (m[1], current))
+    return m[1] if new > old else None
+
+
+def watch_updates(current, enabled, found, log, first_s=30, sleep=time.sleep):
+    """Thread: asks once a day while enabled() and calls found(version or None)."""
+    sleep(first_s)
+    last = None
+    while True:
+        if enabled() and (last is None or time.time() - last >= 86400):
+            try:
+                found(newer_version(current))
+                last = time.time()
+            except (OSError, ValueError, http.client.HTTPException) as e:
+                log(f"update check failed, trying again in an hour: {e}")
+        sleep(3600)
+
+
+# --- end of updates
+
+
 class Phone:
     """Switches the astral-pins-phone service, which the Android app connects to."""
     UNIT = "astral-pins-phone.service"
@@ -480,7 +519,8 @@ class IntervalDialog(Gtk.Window):
         except (OSError, ValueError, KeyError, TypeError):
             return DEFAULT_MS
 
-    def __init__(self, app):
+    def __init__(self, app, win):
+        self.win = win
         super().__init__(application=app, title="Measuring interval", resizable=False,
                          border_width=16, window_position=Gtk.WindowPosition.CENTER)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -492,12 +532,14 @@ class IntervalDialog(Gtk.Window):
         row.add(self.field)
         row.add(Gtk.Label(label=f"ms  ({MIN_MS}–{MAX_MS})"))
         self.note = Gtk.Label(wrap=True, xalign=0, max_width_chars=52, width_chars=52)
+        self.updates = Gtk.CheckButton(label="Look for a new version once a day (asks github.com)",
+                                       active=win.cfg.get("check_updates", True))
         buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
         cancel, save = Gtk.Button(label="Cancel"), Gtk.Button(label="Save", can_default=True)
         cancel.connect("clicked", lambda *_: self.destroy())
         save.connect("clicked", self.save)
         buttons.add(cancel); buttons.add(save)
-        for w in (row, self.note, buttons):
+        for w in (row, self.note, self.updates, buttons):
             box.add(w)
         self.add(box)
         self.set_default(save)
@@ -523,6 +565,10 @@ class IntervalDialog(Gtk.Window):
             os.replace(self.CONFIG + ".tmp", self.CONFIG)
         except OSError as e:
             log(f"can't save the interval: {e}")
+        self.win.cfg["check_updates"] = self.updates.get_active()
+        save_cfg(self.win.cfg)
+        if not self.updates.get_active():
+            self.win.update = None
         self.destroy()
 
 
@@ -550,6 +596,7 @@ class Readout(Gtk.Window):
         self.last_xy = (0, 0)
         self.hidden_at = 0.0
         self.phone = Phone(self.queue_draw)
+        self.update = None        # number of a newer version
         self.span = HISTORY_S     # time axis of the graphs, seconds
         self.mouse = None
         self.interval_ms = IntervalDialog.load()
@@ -632,7 +679,31 @@ class Readout(Gtk.Window):
 
     def edit_interval(self):
         self.dismiss("interval dialog")
-        IntervalDialog(self.get_application()).present()
+        IntervalDialog(self.get_application(), self).present()
+
+    def open_releases(self):
+        self.dismiss("update")
+        try:
+            Gio.AppInfo.launch_default_for_uri(RELEASES, None)
+        except GLib.Error as e:
+            log(f"can't open the browser: {e.message}")
+
+    def update_found(self, version):
+        """A newer version, or None. Shown in the popup; announced once per version."""
+        self.update = version if self.cfg.get("check_updates", True) else None
+        if self.update and self.cfg.get("update_seen") != version:
+            self.cfg["update_seen"] = version
+            save_cfg(self.cfg)
+            log(f"version {version} is available")
+            try:
+                Gio.Subprocess.new(["notify-send", "-a", "astral-pins",
+                                    f"astral-pins {version} is available",
+                                    f"You have {__version__}. To get it, click the tray icon, "
+                                    "then Update."], Gio.SubprocessFlags.NONE)
+            except GLib.Error as e:
+                log(f"notify-send: {e.message}")
+        self.queue_draw()
+        return False
 
     def hover(self, pos):
         self.mouse = pos
@@ -744,7 +815,10 @@ class Readout(Gtk.Window):
                         self.phone.toggle, None if on else GREEN)
         if not on:
             self.text(cr, x + 12, y + 13, self.phone.text(w > self.CW), 9, DIM)
-        self.button(cr, -(w - 16), y + 8, f"Every {self.interval_ms} ms", self.edit_interval)
+        x = self.button(cr, -(w - 16), y + 8, f"Every {self.interval_ms} ms", self.edit_interval)
+        if self.update:
+            self.button(cr, 8 - x, y + 8, f"Update to {self.update}" if w > self.CW else "Update",
+                        self.open_releases, BLUE)
         if self.tip:
             self.draw_tip(cr, *self.tip)
 
@@ -762,7 +836,8 @@ class Readout(Gtk.Window):
         PangoCairo.show_layout(cr, lay)
 
     def button(self, cr, x, y, s, cb, color=None):
-        """A filled button with its left edge at x (or right edge at -x); returns its right edge."""
+        """A filled button with its left edge at x (or right edge at -x); returns its other edge."""
+        right = x < 0
         lay = PangoCairo.create_layout(cr)
         lay.set_font_description(Pango.FontDescription("Sans Bold 9"))
         lay.set_text(s, -1)
@@ -780,7 +855,7 @@ class Readout(Gtk.Window):
         cr.move_to(x + 12, y + (h - th) / 2); cr.set_source_rgb(*(BG if color else FG))
         PangoCairo.show_layout(cr, lay)
         self.rects.append((x, y, w, h, cb))
-        return x + w
+        return x if right else x + w
 
     def link(self, cr, x0, x, y, s, cb, color=DIM, align="l"):
         tw, th = self.text(cr, x, y, s, 9, color, align=align)
@@ -1001,6 +1076,9 @@ class Tray:
         self.tick()
         self.sample()
         GLib.timeout_add_seconds(1, self.tick)
+        threading.Thread(target=watch_updates, daemon=True, args=(
+            __version__, lambda: self.win.cfg.get("check_updates", True),
+            lambda v: GLib.idle_add(self.win.update_found, v), log)).start()
         if PhoneOffer.wanted(self.win.cfg):
             PhoneOffer(app, self.win.phone, self.win.cfg)
 
