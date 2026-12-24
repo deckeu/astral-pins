@@ -51,6 +51,9 @@ final class Store {
     }
     boolean sound() { return p.getBoolean("sound", true); }
     void sound(boolean on) { p.edit().putBoolean("sound", on).apply(); }
-    boolean graphs() { return p.getBoolean("graphs", false); }
-    void graphs(boolean on) { p.edit().putBoolean("graphs", on).apply(); }
+    /** One of DashView's views. */
+    int view() { return p.getInt("view", p.getBoolean("graphs", false) ? DashView.PINS : DashView.BARS); }
+    void view(int v) { p.edit().putInt("view", v).apply(); }
+    boolean inAmps() { return p.getBoolean("in_amps", false); }
+    void inAmps(boolean on) { p.edit().putBoolean("in_amps", on).apply(); }
 }

@@ -46,7 +46,7 @@ def alpha(color, a):
     return c
 
 
-TOPS = (2, 4, 6, 8, 10, 12, 16, 20, 30, 60, 100, 200, 300, 400, 500, 600, 800, 1000, 2000)
+TOPS = (2, 4, 6, 8, 10, 12, 16, 20, 30, 40, 50, 60, 100, 200, 300, 400, 500, 600, 800, 1000, 2000)
 
 
 def ago(s):
@@ -67,15 +67,22 @@ def unbroken(points, gap):
     return runs
 
 
+# Pin areas of the stacked graph. None is close to the green, amber and red of the status, and
+# neighbours stay distinct with the common kinds of colour blindness.
+PINS = [QColor("#" + c) for c in "2a76c3 a32c74 9583fa 08acb9 7444b4 d76ac0".split()]
+
+
 def slice_s(span):
     """Seconds that share one point of a graph."""
     return max(0.1, span / 120)
 
 
-def slices(samples, span):
+def slices(samples, span, together=False):
     """[(time, watts, pin amps)] -> [(seconds ago, watts, pin amps)] with one point per slice.
 
     A point is the highest reading of its slice: always a measured value, and no peak is lost.
+    With together, its pins are those of the one reading with the highest total, so that they
+    add up; otherwise each pin has its own highest reading.
     The slices are fixed in time; otherwise the line would change shape while it moves.
     """
     now, width, groups = samples[-1][0], slice_s(span), {}
@@ -83,11 +90,23 @@ def slices(samples, span):
         groups.setdefault(int(s[0] // width), []).append(s)
 
     def point(ago, g):
+        if together:
+            return ago, *max(g, key=lambda s: s[1])[1:]
         return ago, max(s[1] for s in g), [max(p) for p in zip(*(s[2] for s in g))]
     out = [point(now - sum(s[0] for s in g) / len(g), g) for g in groups.values()]
     # The newest slice is still filling up; a full slice's worth keeps the line's end calm.
     out[-1] = point(0.0, [s for s in samples if now - s[0] < width])
     return out
+
+
+def stack(watts, amps, unit):
+    """The upper edge of every pin's area; the last one is the total."""
+    total, edges, at = sum(amps), [], 0.0
+    scale = 1 if unit == "A" else watts / total if total > 0 else 0
+    for a in amps:
+        at += a * scale
+        edges.append(at)
+    return edges
 
 
 def settled(states, warn):
@@ -308,14 +327,14 @@ class Source:
             self.watts.append(self.total_w())
             self.amps.append(amps)
 
-    def visible(self, span):
+    def visible(self, span, together=False):
         """The last span seconds, as slices()."""
         now, out = self.times[-1], []
         for s in zip(reversed(self.times), reversed(self.watts), reversed(self.amps)):
             if now - s[0] > span + slice_s(span):       # the oldest slice must be whole
                 break
             out.append(s)
-        return slices(out[::-1], span)
+        return slices(out[::-1], span, together)
 
     def live(self):
         return "pins" in self.st and time.monotonic() - self.st["t"] <= STALE_S
@@ -453,8 +472,9 @@ class Readout(QWidget):
         """The Astral card always; the WireView's once it has been seen."""
         return [s for s in self.sources if s.key == "astral" or s.seen]
 
-    def expanded(self):
-        return bool(self.settings.get("pin_graphs"))
+    def shown(self):
+        """The section below the cards: "pins", "stack" or none."""
+        return self.settings.get("section", "pins" if self.settings.get("pin_graphs") else "")
 
     def hideEvent(self, ev):
         self.hidden_at = time.monotonic()
@@ -463,7 +483,7 @@ class Readout(QWidget):
         """Show next to anchor (the icon's global QRect), inside the work area."""
         self.anchor = anchor
         w = self.CW * len(self.cards())
-        h = self.BASE_H + (self.EXTRA_H if self.expanded() else 0) + self.FOOT_H
+        h = self.BASE_H + (self.EXTRA_H if self.shown() else 0) + self.FOOT_H
         c = anchor.center()
         screen = QGuiApplication.screenAt(c) or QGuiApplication.primaryScreen()
         area = screen.availableGeometry()
@@ -521,10 +541,14 @@ class Readout(QWidget):
             save_settings(self.settings)
             self.on_interval(dialog.field.value())
 
-    def toggle_graphs(self):
-        self.settings["pin_graphs"] = not self.expanded()
+    def toggle_section(self, name):
+        self.settings["section"] = "" if self.shown() == name else name
         save_settings(self.settings)
         self.popup(self.anchor)
+
+    def set_unit(self, unit):
+        self.settings["stack_unit"] = unit
+        save_settings(self.settings)
 
     def next_screen(self):
         names = list(core.WV_SCREENS)
@@ -585,8 +609,10 @@ class Readout(QWidget):
     def draw_card(self, p, src, x0):
         w, hb, st = self.CW, self.BASE_H, src.st
         if x0 == 0:
-            self.link(p, x0, 16, ("▾" if self.expanded() else "▸") + " pin graphs",
-                      self.toggle_graphs, FG if self.expanded() else DIM)
+            for x, name, label in ((16, "pins", "pin graphs"), (112, "stack", "stacked graph")):
+                on = self.shown() == name
+                self.link(p, x0, x, ("▾ " if on else "▸ ") + label,
+                          lambda name=name: self.toggle_section(name), FG if on else DIM)
         if not src.live():
             name = "WireView" if src.key == "wireview" else "GPU sensor"
             draw_text(p, w / 2, hb / 2 - 40, f"{name} not available", 15, DIM, True, align="c")
@@ -651,8 +677,10 @@ class Readout(QWidget):
             cur = self.settings.get("wv_screen")
             self.link(p, x0, 150, f"▣ screen: {cur.capitalize()} ›" if cur else "▣ change screen ›",
                       self.next_screen, FG if cur else DIM)
-        if self.expanded():
+        if self.shown() == "pins":
             self.draw_pin_graphs(p, src, x0)
+        elif self.shown() == "stack":
+            self.draw_stack(p, src, x0)
 
     def draw_pin_graphs(self, p, src, x0):
         """2x3 grid of per-pin current history on one shared scale."""
@@ -670,8 +698,41 @@ class Readout(QWidget):
             self.graph(p, x0, cx, cy + 18, cw, ch - 22, points, top, "A",
                        pin_color(max(v for _, v in points)), (core.WARN_A, core.LIMIT_A))
 
-    def graph(self, p, x0, x, y, w, h, points, top, unit, color, marks=()):
-        """(seconds ago, value) points with a value axis, a time axis and the hovered reading."""
+    def draw_stack(self, p, src, x0):
+        """All pins in one graph, on top of each other: the upper edge is the total."""
+        w, y0 = self.CW, self.BASE_H
+        p.fillRect(QRectF(16, y0, w - 32, 1), alpha(Qt.white, .10))
+        unit = "A" if self.settings.get("stack_unit") == "A" else "W"
+        draw_text(p, 16, y0 + 9, "All pins, adding up to the total", 9, DIM)
+        for x, u, label in ((w - 64, "W", "watts"), (w - 16, "A", "amps")):
+            self.link(p, x0, x, label, lambda u=u: self.set_unit(u), FG if u == unit else DIM,
+                      align="r", y=y0 + 9)
+        data = [(t, stack(v, amps, unit)) for t, v, amps in src.visible(self.span, True)]
+        at = self.graph(p, x0, 16, y0 + 32, w - 32, self.EXTRA_H - 32 - 48,
+                        [(t, e[-1]) for t, e in data],
+                        axis_top([50 if unit == "W" else 4] + [e[-1] for _, e in data]), unit, FG,
+                        areas=[e for _, e in data])
+        # The legend has the values of the hovered point, otherwise the current ones.
+        pins = src.view["pins"]
+        amps = [a for *_, a in pins]
+        edges = stack(src.total_w(src.view), amps, unit)
+        if at is not None:
+            edges = next(e for t, e in data if t == at)
+        for i, (pin, *_) in enumerate(pins):
+            x, y = 16 + (i % 3) * (w - 32) / 3, y0 + self.EXTRA_H - 42 + (i // 3) * 19
+            p.fillRect(QRectF(x, y + 3, 10, 10), PINS[i])
+            draw_text(p, x + 16, y, f"P{pin}", 9, DIM, True)
+            v = edges[i] - (edges[i - 1] if i else 0)
+            draw_text(p, x + 40, y, f"{v:.2f} A" if unit == "A" else f"{v:.0f} W", 9,
+                      pin_color(amps[i]) if at is None and amps[i] >= core.WARN_A else FG,
+                      True, True)
+
+    def graph(self, p, x0, x, y, w, h, points, top, unit, color, marks=(), areas=None):
+        """(seconds ago, value) points with a value axis, a time axis and the hovered reading.
+
+        areas: for each point the upper edges of the areas below the line. Returns the seconds
+        ago of the hovered point, if any.
+        """
         gx, gw, gh = x + 34, w - 34, h - 13
         p.fillRect(QRectF(gx, y, gw, gh), PANEL)
         for i in range(3):
@@ -687,10 +748,22 @@ class Readout(QWidget):
         for mark, mc in zip(marks, (AMBER, RED)):
             if mark < top:
                 p.fillRect(QRectF(gx, y + gh - gh * mark / top, gw, 1), alpha(mc, .6))
-        spots = [(gx + gw - gw * t / span, y + gh - (gh - 1) * min(1, v / top), t, v)
-                 for t, v in points if t <= span]
+        def level(v):
+            return y + gh - (gh - 1) * min(1, v / top)
+        spots = [(gx + gw - gw * t / span, level(v), t, v, k)
+                 for k, (t, v) in enumerate(points) if t <= span]
+        runs = unbroken(spots, max(GAP_S, 1.6 * slice_s(span)))
+        for run in runs if areas else ():
+            for i in reversed(range(len(PINS))):        # each covers the ones above its edge
+                area = QPainterPath(QPointF(run[0][0], y + gh))
+                for s in run:
+                    area.lineTo(s[0], level(areas[s[4]][i]))
+                area.lineTo(run[-1][0], y + gh)
+                area.closeSubpath()
+                p.fillPath(area, PINS[i])
+                p.strokePath(area, QPen(PANEL, 1))
         path = QPainterPath()
-        for run in unbroken(spots, max(GAP_S, 1.6 * slice_s(span))):
+        for run in runs:
             path.moveTo(*run[0][:2])
             for s in run[1:]:
                 path.lineTo(*s[:2])
@@ -698,11 +771,13 @@ class Readout(QWidget):
         if self.mouse and spots:
             mx, my = self.mouse.x() - x0, self.mouse.y()
             if gx <= mx <= gx + gw and y <= my <= y + gh:
-                px, py, t, v = min(spots, key=lambda s: abs(s[0] - mx))
+                px, py, t, v, _ = min(spots, key=lambda s: abs(s[0] - mx))
                 when = "now" if t < 0.5 else f"{t:.0f} s ago" if t < 119.5 else \
                     f"{round(t) // 60} min {round(t) % 60} s ago"
                 self.tip = (x0 + px, y, gh, py,
                             f"{v:.2f} A  {when}" if unit == "A" else f"{v:.0f} W  {when}")
+                return t
+        return None
 
     def draw_tip(self, p, x, y, gh, py, s):
         """Marks the hovered point; the label sits above its graph."""

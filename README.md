@@ -93,6 +93,10 @@ view), so short peaks stay visible. An outage of the sensor shows as a gap. The 
 latest readings, or on the highest one for a pin that reached the warning level. Alerts and peaks
 use every reading.
 
+*Stacked graph* shows all pins on top of each other, each in its own colour, adding up to the
+total in watts or amps. Every point is one single reading, the one with the highest total in its
+slice of time. If one area is thicker than the others, that pin carries more than its share.
+
 ## Android app
 
 Shows the readings on a phone or tablet next to you while you play, with the PC on Linux or
@@ -108,7 +112,8 @@ Windows. Needs Android 8 or later. In short:
 The app remembers the PC, finds it again if its address changes, and keeps the screen on
 while readings arrive. It sounds an alarm on warnings and critical readings, but only while
 it is on screen; the PC's own alert and auto-shutdown don't depend on it. Pinch a graph to
-change its time axis, double-tap to reset, touch it to read a sample. *Settings* has the
+change its time axis, double-tap to reset, touch it to read a sample. The button at the top
+switches between bars, one graph per pin and the stacked graph. *Settings* has the
 refresh rate (the PC's own by default), the alarm sound and *Forget this PC*.
 
 If the app doesn't find the PC: both must be in the same network (no guest Wi-Fi or VPN), and
@@ -126,7 +131,7 @@ own has a different signature, so uninstall the released app first.
 
 ## Windows (preview)
 
-> An earlier preview was tested on one Windows PC; 1.1.0 passed the automated tests only. Before relying on it for protection, compare its
+> An earlier preview was tested on one Windows PC; later versions passed the automated tests only. Before relying on it for protection, compare its
 > readings with GPU Tweak III or HWiNFO.
 
 `windows/` holds a separate program with the same limits, alerts, 30 s auto-shutdown and

@@ -94,7 +94,7 @@ def interval_note(ms):
     return False, "No noticeable effect on performance."
 
 
-TOPS = (2, 4, 6, 8, 10, 12, 16, 20, 30, 60, 100, 200, 300, 400, 500, 600, 800, 1000, 2000)
+TOPS = (2, 4, 6, 8, 10, 12, 16, 20, 30, 40, 50, 60, 100, 200, 300, 400, 500, 600, 800, 1000, 2000)
 
 
 def ago(s):
@@ -115,15 +115,23 @@ def unbroken(points, gap):
     return runs
 
 
+# Pin areas of the stacked graph. None is close to the green, amber and red of the status, and
+# neighbours stay distinct with the common kinds of colour blindness.
+PINS = [tuple(int(c[i:i + 2], 16) / 255 for i in (0, 2, 4)) for c in
+        "2a76c3 a32c74 9583fa 08acb9 7444b4 d76ac0".split()]
+
+
 def slice_s(span):
     """Seconds that share one point of a graph."""
     return max(0.1, span / 120)
 
 
-def slices(samples, span):
+def slices(samples, span, together=False):
     """[(time, watts, pin amps)] -> [(seconds ago, watts, pin amps)] with one point per slice.
 
     A point is the highest reading of its slice: always a measured value, and no peak is lost.
+    With together, its pins are those of the one reading with the highest total, so that they
+    add up; otherwise each pin has its own highest reading.
     The slices are fixed in time; otherwise the line would change shape while it moves.
     """
     now, width, groups = samples[-1][0], slice_s(span), {}
@@ -131,11 +139,23 @@ def slices(samples, span):
         groups.setdefault(int(s[0] // width), []).append(s)
 
     def point(ago, g):
+        if together:
+            return ago, *max(g, key=lambda s: s[1])[1:]
         return ago, max(s[1] for s in g), [max(p) for p in zip(*(s[2] for s in g))]
     out = [point(now - sum(s[0] for s in g) / len(g), g) for g in groups.values()]
     # The newest slice is still filling up; a full slice's worth keeps the line's end calm.
     out[-1] = point(0.0, [s for s in samples if now - s[0] < width])
     return out
+
+
+def stack(watts, amps, unit):
+    """The upper edge of every pin's area; the last one is the total."""
+    total, edges, at = sum(amps), [], 0.0
+    scale = 1 if unit == "A" else watts / total if total > 0 else 0
+    for a in amps:
+        at += a * scale
+        edges.append(at)
+    return edges
 
 
 def settled(states, warn):
@@ -218,14 +238,14 @@ class Source:
     def reset_peaks(self):
         self.peaks = [a for *_, a in self.st["pins"]] if has_data(self.st) else [0.0] * 6
 
-    def visible(self, span):
+    def visible(self, span, together=False):
         """The last span seconds, as slices()."""
         now, out = self.times[-1], []
         for s in zip(reversed(self.times), reversed(self.history), reversed(self.pin_hist)):
             if now - s[0] > span + slice_s(span):       # the oldest slice must be whole
                 break
             out.append(s)
-        return slices(out[::-1], span)
+        return slices(out[::-1], span, together)
 
     def level(self):
         return self.st.get("level", 0) if has_data(self.st) else 0
@@ -514,7 +534,7 @@ class Readout(Gtk.Window):
 
     @property
     def H(self):
-        return self.BASE_H + (self.EXTRA_H if self.expanded else 0) + self.FOOT_H
+        return self.BASE_H + (self.EXTRA_H if self.shown else 0) + self.FOOT_H
 
     @property
     def W(self):
@@ -524,7 +544,8 @@ class Readout(Gtk.Window):
         super().__init__(application=app, title="12V-2x6 Readout")
         self.sources = sources
         self.cfg = load_cfg()
-        self.expanded = bool(self.cfg.get("pin_graphs", False))
+        # section below the cards: "pins", "stack" or none
+        self.shown = self.cfg.get("section", "pins" if self.cfg.get("pin_graphs") else "")
         self.rects = []           # clickable areas: (x, y, w, h, callback)
         self.last_xy = (0, 0)
         self.hidden_at = 0.0
@@ -641,11 +662,16 @@ class Readout(Gtk.Window):
                 break
         return True
 
-    def toggle_graphs(self):
-        self.expanded = not self.expanded
-        self.cfg["pin_graphs"] = self.expanded
+    def toggle_section(self, name):
+        self.shown = "" if self.shown == name else name
+        self.cfg["section"] = self.shown
         save_cfg(self.cfg)
         self.popup_at(*self.last_xy)         # resize + keep it attached to the icon
+        self.area.queue_draw()
+
+    def set_unit(self, unit):
+        self.cfg["stack_unit"] = unit
+        save_cfg(self.cfg)
         self.area.queue_draw()
 
     def next_wv_screen(self):
@@ -764,8 +790,10 @@ class Readout(Gtk.Window):
     def draw_card(self, cr, src, w, h, x0, first):
         st, hb = src.st, self.BASE_H
         if first:
-            self.link(cr, x0, 16, hb - 24, ("▾" if self.expanded else "▸") + " pin graphs",
-                      self.toggle_graphs, FG if self.expanded else DIM)
+            for x, name, label in ((16, "pins", "pin graphs"), (112, "stack", "stacked graph")):
+                on = self.shown == name
+                self.link(cr, x0, x, hb - 24, ("▾ " if on else "▸ ") + label,
+                          lambda name=name: self.toggle_section(name), FG if on else DIM)
         if not has_data(st):
             big, small = src.no_data_msg()
             self.text(cr, w / 2, hb / 2 - 30, big, 15, DIM, True, align="c")
@@ -840,8 +868,10 @@ class Readout(Gtk.Window):
         self.graph(cr, x0, 16, gy, w - 32, gh, [(t, v) for t, v, _ in data],
                    axis_top([50] + [v for _, v, _ in data]), "W", GREEN)
 
-        if self.expanded:
+        if self.shown == "pins":
             self.draw_pin_graphs(cr, src, w, hb, warn, limit, x0)
+        elif self.shown == "stack":
+            self.draw_stack(cr, src, w, hb, warn, limit, x0)
 
     def draw_pin_graphs(self, cr, src, w, y0, warn, limit, x0):
         """2x3 grid of per-pin current history, all on one shared scale."""
@@ -864,8 +894,41 @@ class Readout(Gtk.Window):
             self.graph(cr, x0, cx, cy + 18, cw, ch - 22, points, top, "A",
                        pin_color(max(v for _, v in points), warn, limit), (warn, limit))
 
-    def graph(self, cr, x0, x, y, w, h, points, top, unit, col, marks=()):
-        """(seconds ago, value) points with a value axis, a time axis and the hovered reading."""
+    def draw_stack(self, cr, src, w, y0, warn, limit, x0):
+        """All pins in one graph, on top of each other: the upper edge is the total."""
+        cr.set_source_rgba(1, 1, 1, 0.10)
+        cr.rectangle(16, y0, w - 32, 1); cr.fill()
+        unit = "A" if self.cfg.get("stack_unit") == "A" else "W"
+        self.text(cr, 16, y0 + 9, "All pins, adding up to the total", 9, DIM)
+        for x, u, label in ((w - 64, "W", "watts"), (w - 16, "A", "amps")):
+            self.link(cr, x0, x, y0 + 9, label, lambda u=u: self.set_unit(u),
+                      FG if u == unit else DIM, align="r")
+        data = [(t, stack(v, amps, unit)) for t, v, amps in src.visible(self.span, True)]
+        at = self.graph(cr, x0, 16, y0 + 32, w - 32, self.EXTRA_H - 32 - 48,
+                        [(t, e[-1]) for t, e in data],
+                        axis_top([50 if unit == "W" else 4] + [e[-1] for _, e in data]), unit, FG,
+                        areas=[e for _, e in data])
+        # The legend has the values of the hovered point, otherwise the current ones.
+        pins = src.view["pins"]
+        amps = [a for *_, a in pins]
+        edges = stack(src.total_w(src.view), amps, unit)
+        if at is not None:
+            edges = next(e for t, e in data if t == at)
+        for i, (p, *_) in enumerate(pins):
+            x, y = 16 + (i % 3) * (w - 32) / 3, y0 + self.EXTRA_H - 42 + (i // 3) * 19
+            cr.set_source_rgb(*PINS[i]); cr.rectangle(x, y + 3, 10, 10); cr.fill()
+            self.text(cr, x + 16, y, f"P{p}", 9, DIM, True)
+            v = edges[i] - (edges[i - 1] if i else 0)
+            self.text(cr, x + 40, y, f"{v:.2f} A" if unit == "A" else f"{v:.0f} W", 9,
+                      pin_color(amps[i], warn, limit) if at is None and amps[i] >= warn else FG,
+                      True, mono=True)
+
+    def graph(self, cr, x0, x, y, w, h, points, top, unit, col, marks=(), areas=None):
+        """(seconds ago, value) points with a value axis, a time axis and the hovered reading.
+
+        areas: for each point the upper edges of the areas below the line. Returns the seconds
+        ago of the hovered point, if any.
+        """
         gx, gw, gh = x + 32, w - 32, h - 13
         cr.set_source_rgb(*PANEL); cr.rectangle(gx, y, gw, gh); cr.fill()
         for i in range(3):
@@ -882,9 +945,21 @@ class Readout(Gtk.Window):
             if mark < top:
                 cr.set_source_rgba(*mc, 0.6); cr.rectangle(gx, y + gh - gh * mark / top, gw, 1)
                 cr.fill()
-        spots = [(gx + gw - gw * t / span, y + gh - (gh - 1) * min(1, v / top), t, v)
-                 for t, v in points if t <= span]
-        for run in unbroken(spots, max(GAP_S, 1.6 * slice_s(span))):
+        def level(v):
+            return y + gh - (gh - 1) * min(1, v / top)
+        spots = [(gx + gw - gw * t / span, level(v), t, v, k)
+                 for k, (t, v) in enumerate(points) if t <= span]
+        runs = unbroken(spots, max(GAP_S, 1.6 * slice_s(span)))
+        for run in runs if areas else ():
+            for i in reversed(range(len(PINS))):        # each covers the ones above its edge
+                cr.move_to(run[0][0], y + gh)
+                for s in run:
+                    cr.line_to(s[0], level(areas[s[4]][i]))
+                cr.line_to(run[-1][0], y + gh)
+                cr.close_path()
+                cr.set_source_rgb(*PINS[i]); cr.fill_preserve()
+                cr.set_source_rgb(*PANEL); cr.set_line_width(1); cr.stroke()
+        for run in runs:
             cr.move_to(*run[0][:2])
             for s in run[1:]:
                 cr.line_to(*s[:2])
@@ -892,11 +967,13 @@ class Readout(Gtk.Window):
         if self.mouse and spots:
             mx, my = self.mouse[0] - x0, self.mouse[1]
             if gx <= mx <= gx + gw and y <= my <= y + gh:
-                px, py, t, v = min(spots, key=lambda s: abs(s[0] - mx))
+                px, py, t, v, _ = min(spots, key=lambda s: abs(s[0] - mx))
                 when = "now" if t < 0.5 else f"{t:.0f} s ago" if t < 119.5 else \
                     f"{round(t) // 60} min {round(t) % 60} s ago"
                 self.tip = (x0 + px, y, gh, py,
                             f"{v:.2f} A  {when}" if unit == "A" else f"{v:.0f} W  {when}")
+                return t
+        return None
 
 
 # ----------------------------------------------------------------- tray -----
