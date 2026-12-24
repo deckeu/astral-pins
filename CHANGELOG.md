@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.0 — 2026-12-24
+
+- Windows preview (`windows/`): tray icon, popup, alerts and auto-shutdown for the ROG
+  Astral and WireView Pro II.
+- Android app (`android/`) that shows the readings over the local network, from Linux and
+  Windows PCs. Off by default and read-only. The PC offers it once, on the first launch.
+- Graphs have labelled axes, show single readings, and can be zoomed up to an hour.
+- Reading the Astral on Linux takes one request instead of 24, about an eighth of the CPU
+  time.
+- Adjustable measuring interval (100-2000 ms), which the Android app follows. Alerts now need
+  about 2 s of abnormal readings instead of 3 samples.
+- Fixed (Linux): with an old critical alert still open, a single new critical reading shut
+  the PC down at once. The 30 s countdown now restarts after 10 s without critical readings.
+- Fixed (Linux): one failed sensor read no longer counts as an all-clear.
+
 ## 1.0.0 — 2026-11-25
 
 First release.

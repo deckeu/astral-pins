@@ -6,7 +6,7 @@ set -euo pipefail
 BIN="$HOME/.local/bin"
 UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
-for s in astral-pins-tray astral-pins; do
+for s in astral-pins-phone astral-pins-tray astral-pins; do
   systemctl --user disable --now "$s.service" 2>/dev/null || true
   rm -f "$UNITS/$s.service" "$BIN/$s"
 done

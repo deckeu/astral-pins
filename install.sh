@@ -71,6 +71,9 @@ echo "Installing for $USER"
 install -Dm755 astral-pins "$BIN/astral-pins"
 ok "$BIN/astral-pins"
 install -Dm644 systemd/astral-pins.service "$UNITS/astral-pins.service"
+install -Dm755 astral_phone.py "$BIN/astral-pins-phone"
+install -Dm644 systemd/astral-pins-phone.service "$UNITS/astral-pins-phone.service"
+ok "$BIN/astral-pins-phone (off until you turn it on)"
 if [ "$TRAY" = 1 ]; then
   install -Dm755 astral-pins-tray "$BIN/astral-pins-tray"
   install -Dm644 systemd/astral-pins-tray.service "$UNITS/astral-pins-tray.service"
@@ -80,6 +83,7 @@ systemctl --user daemon-reload
 systemctl --user enable astral-pins.service >/dev/null 2>&1
 systemctl --user restart astral-pins.service
 ok "astral-pins.service enabled and running"
+systemctl --user try-restart astral-pins-phone.service
 if [ "$TRAY" = 1 ]; then
   systemctl --user enable astral-pins-tray.service >/dev/null 2>&1
   systemctl --user restart astral-pins-tray.service

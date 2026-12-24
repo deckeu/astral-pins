@@ -1,6 +1,7 @@
 # astral-pins
 
-Per-pin **12V-2x6 / 12VHPWR** current monitoring and over-current watchdog for Linux:
+Per-pin **12V-2x6 / 12VHPWR** current monitoring and over-current watchdog for Linux
+(and, as a [preview](#windows-preview), Windows), with an [Android app](#android-app):
 the GPU Tweak III "Power Detector+" experience for **ASUS ROG Astral** RTX 50 cards,
 plus optional **Thermal Grizzly WireView Pro II** support.
 
@@ -10,7 +11,7 @@ plus optional **Thermal Grizzly WireView Pro II** support.
 
 - **Live per-pin readings** from the ROG Astral's onboard current sensor (ITE IT8915FN,
   read over the NVIDIA driver's I2C buses), no root needed once access is granted.
-- **Watchdog** (systemd user service), checked every second, alert after 3 s sustained:
+- **Watchdog** (systemd user service), checked every second, alert after about 2 s sustained:
 
   | Condition | Level |
   |---|---|
@@ -78,10 +79,84 @@ journalctl --user -u astral-pins -f
 
 Thresholds are constants at the top of the watchdog section in `astral-pins`.
 
+## Graphs and measuring interval
+
+The popup's graphs show the last 2 minutes. Point at a graph to read a single sample, turn
+the mouse wheel to change the time axis (up to an hour) and double-click to reset it.
+
+*Every 1000 ms* at the bottom right sets how often the PC measures, from 100 to 2000 ms. An
+alert needs about 2 s of abnormal readings at any setting. The Astral's sensor has a new value
+only twice a second, so it is read at most 5 times a second.
+
+Each point in a graph is the highest reading of its slice of time (one second in the 2-minute
+view), so short peaks stay visible. An outage of the sensor shows as a gap. The numbers and bars settle twice a second on the average of the
+latest readings, or on the highest one for a pin that reached the warning level. Alerts and peaks
+use every reading.
+
+## Android app
+
+Shows the readings on a phone or tablet next to you while you play, with the PC on Linux or
+Windows. Needs Android 8 or later. In short:
+
+1. On the PC, choose *Turn on phone app* when it asks on the first launch, or later in the
+   window behind the tray icon.
+2. On the phone, install `astral-pins-*-android.apk` from the
+   [latest release](https://github.com/deckeu/astral-pins/releases/latest). Android asks you
+   to allow installs from your browser, because the app isn't from the Play Store.
+3. Open the app, tap your PC in the list and enter the 8-digit code the PC shows.
+
+The app remembers the PC, finds it again if its address changes, and keeps the screen on
+while readings arrive. It sounds an alarm on warnings and critical readings, but only while
+it is on screen; the PC's own alert and auto-shutdown don't depend on it. Pinch a graph to
+change its time axis, double-tap to reset, touch it to read a sample. *Settings* has the
+refresh rate (the PC's own by default), the alarm sound and *Forget this PC*.
+
+If the app doesn't find the PC: both must be in the same network (no guest Wi-Fi or VPN), and
+the firewall must allow port 47125 (TCP and UDP). Windows asks once: choose *Allow*.
+
+Phone access is off by default and read-only: nothing on the phone can change or shut down the
+PC. The PC answers only local addresses that send the code, and blocks an address for a minute
+after 5 wrong codes. The connection isn't encrypted, so others in your network could read
+the values and the code; use it in a network you trust. On Linux without the tray:
+`systemctl --user enable --now astral-pins-phone` and `astral-pins-phone --code`
+(`--new-code` to unpair all phones).
+
+To build it: `cd android && ./gradlew assembleDebug` (JDK 17+, Android SDK 36). A build of your
+own has a different signature, so uninstall the released app first.
+
+## Windows (preview)
+
+> An earlier preview was tested on one Windows PC; 1.1.0 passed the automated tests only. Before relying on it for protection, compare its
+> readings with GPU Tweak III or HWiNFO.
+
+`windows/` holds a separate program with the same limits, alerts, 30 s auto-shutdown and
+popup, in a single process with a tray icon. It needs 64-bit Windows 10/11 and the NVIDIA
+driver, and no administrator rights. Differences from the Linux version:
+
+- Astral pins are numbered 1-6, as other Windows tools do. Pin 1 is `P0` on Linux.
+- Only known ROG Astral cards are read (list in `windows/astral_hw.py`).
+- It runs only while you are logged in. Turn on *Start with Windows* in the tray menu.
+- The alert doesn't take keyboard focus, so typing in a game can't answer it. Exclusive
+  fullscreen games may hide it; the countdown runs anyway.
+- The tray menu also has a dry-run test alert, a diagnostics report and the log.
+
+Close Thermal Grizzly's software first: only one program can use the WireView.
+
+Unzip `astral-pins-*-windows-x64.zip` from the
+[latest release](https://github.com/deckeu/astral-pins/releases/latest) and run `astral-pins.exe`. It isn't code-signed, so
+SmartScreen may warn about it. To run from source instead (Python 3.12):
+
+```powershell
+cd windows
+pip install -r requirements.txt
+python astral_app.py
+```
+
 ## How it talks to the hardware
 
 **ROG Astral** — I2C address `0x2B` on one of the NVIDIA buses, 24 bytes from register
-`0x80`: 6 pins × (u16 mV, u16 mA), big-endian, SMBus byte-data **reads only**.
+`0x80`: 6 pins × (u16 mV, u16 mA), big-endian, SMBus **reads only**. On
+Windows the same block is read through NVAPI's I2C read call.
 
 **WireView Pro II** — USB CDC-ACM (`0483:5740`), 115200 8N1, polled. Commands sent:
 `0x01` (identify), `0x04` (100-byte little-endian sensor frame, sanity-checked since the
@@ -105,6 +180,8 @@ not a certified safety device: inspect and seat your power cable properly.
 - [wireview-hwmon](https://github.com/emaspa/wireview-hwmon) and
   [wireview-linux](https://github.com/emaspa/wireview-linux) — WireView Pro II protocol
 - [wireview-monitor](https://github.com/panayotovip/wireview-monitor)
+- [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) and
+  [12vhpwr-guard](https://github.com/humza-khalid/12vhpwr-guard): NVAPI sensor access and card ids
 
 ## License
 

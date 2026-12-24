@@ -1,0 +1,11 @@
+[Unit]
+Description=astral-pins readings for the Android app (local network, read-only)
+After=astral-pins.service
+
+[Service]
+ExecStart=%h/.local/bin/astral-pins-phone
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

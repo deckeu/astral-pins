@@ -1,0 +1,35 @@
+plugins { id "com.android.application" version "9.3.1" }
+
+// Releases are signed with a key kept outside the repository: a properties file with
+// storeFile, storePassword, keyAlias and keyPassword, named by ASTRAL_PINS_SIGNING.
+def signing = new Properties()
+def signingFile = System.getenv("ASTRAL_PINS_SIGNING")
+if (signingFile) file(signingFile).withInputStream { signing.load(it) }
+
+android {
+    namespace = "io.github.deckeu.astralpins"
+    compileSdk = 36
+    defaultConfig {
+        applicationId = "io.github.deckeu.astralpins"
+        minSdk = 26
+        targetSdk = 36
+        versionCode = 1
+        versionName = "1.1.0"
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    if (signingFile) {
+        signingConfigs {
+            release {
+                storeFile = file(signing.storeFile)
+                storePassword = signing.storePassword
+                keyAlias = signing.keyAlias
+                keyPassword = signing.keyPassword
+            }
+        }
+        buildTypes { release { signingConfig = signingConfigs.release } }
+    }
+    lint { warningsAsErrors = false }
+}
