@@ -35,6 +35,9 @@ HISTORY_S, KEEP_S, STALE_S = 120, 3600, 5   # default and longest time axis of t
 KEEP = 7500             # samples kept: an hour at 1 s, 12 minutes at 100 ms
 REPEAT_S = 0.9          # a repeated value is stored only this often, so that graphs show
                         # a line between two new values instead of steps
+LABELS = {"astral": "GPU sensor", "wireview": "WireView"}
+SHUTDOWN_TIMEOUT_S = 10
+REOPEN_MS = 5000        # a critical alert that was closed without an answer comes back
 GAP_S = 6               # nothing measured for this long: leave a gap in the graph
 SCALE_A = 10.0                      # full scale of the pin bars
 
@@ -181,7 +184,9 @@ class Monitor(QObject):
         self.spread_a = core.SPREAD_A
         self.requests = queue.Queue()
         self.stop = threading.Event()
-        self.shutting_down = False
+        self.shutting_down = False      # test mode only: the dry run is over
+        self.turning_off, self.problem = threading.Lock(), None     # why the last shutdown failed
+        self.published, self.published_level = -1e9, 0
         self.lost_since, self.lost_told = {}, set()
         self.thread = threading.Thread(target=self._run, name="monitor", daemon=True)
 
@@ -190,6 +195,8 @@ class Monitor(QObject):
 
     def set_interval(self, ms):
         self.interval = ms / 1000
+        if "wireview" in self.links:            # the Astral is read often enough at any setting
+            self.links["wireview"].every_s = self.interval
         log.info("measuring every %d ms", ms)
 
     def set_spread(self, a):
@@ -201,10 +208,12 @@ class Monitor(QObject):
         self.thread.join(4)
 
     # --- called from the UI thread
-    def ignore(self):
+    def ignore(self, rev=None):
+        """rev: the version of the alert the user has seen."""
         with self.lock:
             log.info("alert ignored by user")
-            self.alarm.answer_ignore(time.monotonic())
+            self.alarm.answer_ignore(time.monotonic(), rev)
+            self.problem = None
         if self.dry_run:
             self.finished.emit()
 
@@ -213,21 +222,33 @@ class Monitor(QObject):
             return self.alarm.seconds_left(time.monotonic())
 
     def shutdown(self, reason):
-        if self.shutting_down:
+        """Returns at once; Windows is asked in another thread, so that measuring goes on."""
+        if self.shutting_down or not self.turning_off.acquire(blocking=False):
             return
         log.warning("SHUTDOWN%s: %s", " (dry run)" if self.dry_run else "", reason)
         if self.dry_run or not WINDOWS:
             self.shutting_down = True
+            self.turning_off.release()
             self.finished.emit()
             return
+        threading.Thread(target=self._turn_off, name="shutdown", daemon=True).start()
+
+    def _turn_off(self):
         exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "shutdown.exe")
-        r = subprocess.run([exe, "/s", "/f", "/t", "0"], capture_output=True, text=True,
-                           creationflags=subprocess.CREATE_NO_WINDOW)
-        if r.returncode in (0, 1115):               # 1115: already shutting down
-            self.shutting_down = True
-        else:
-            log.error("shutdown.exe failed (%s): %s", r.returncode, r.stderr.strip())
-            self.notice.emit("Windows refused the shutdown. Turn the PC off now.")
+        try:
+            r = subprocess.run([exe, "/s", "/f", "/t", "0"], capture_output=True, text=True,
+                               timeout=SHUTDOWN_TIMEOUT_S,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            problem = None if r.returncode in (0, 1115) else \
+                r.stderr.strip() or f"error {r.returncode}"        # 1115: already shutting down
+        except (OSError, subprocess.SubprocessError) as e:
+            problem = str(e)
+        if problem:
+            log.error("shutdown failed: %s", problem)
+            if not self.problem:                # once; the alert keeps showing it
+                self.notice.emit("Windows refused the shutdown. Turn the PC off now.")
+        self.problem = problem
+        self.turning_off.release()
 
     # --- monitor thread
     def _run(self):
@@ -238,7 +259,7 @@ class Monitor(QObject):
                 self.tick()
             except Exception:                       # must never end the watchdog
                 log.exception("monitor error")
-            self.stop.wait(max(0.002, self.interval - (time.monotonic() - t0)))
+            self.stop.wait(max(0.002, min(self.interval, core.PROTECT_S) - (time.monotonic() - t0)))
         for link in self.links.values():
             link.close()
 
@@ -253,32 +274,35 @@ class Monitor(QObject):
                 except (OSError, KeyError) as e:
                     log.warning("WireView screen change failed: %s", e)
 
-        readings, levels, why, missed = {}, {}, [], False
+        readings, levels, why, news = {}, {}, [], {}
         for key, link in self.links.items():
             d = link.poll()
             self._track_loss(key, link, d)
             if d is None:
-                missed |= link.dev is not None      # connected, but this sample failed
+                news[key] = None
                 continue
             readings[key] = d
-            levels[key], reasons = core.assess(d["pins"], d.get("faults", ()), self.spread_a)
-            label = "WireView" if key == "wireview" else "GPU sensor"
-            why += [f"{label}: {r}" for r in reasons]
+            levels[key], reasons, faults = core.assess(d["pins"], d.get("faults", ()), self.spread_a)
+            if getattr(link, "fresh", True):
+                news[key] = faults
+            why += [f"{LABELS[key]}: {r}" for r in reasons]
 
-        level = max(levels.values(), default=None)
-        if missed and not level:
-            level = None                            # one failed read isn't an all-clear
         with self.lock:
-            action = self.alarm.step(level, time.monotonic())
-            sustained = self.alarm.level
-        now = time.monotonic()
-        self.updated.emit({
-            key: {**readings[key], "t": now, "level": min(levels[key], sustained)}
-            if key in readings else {"error": link.err}
-            for key, link in self.links.items()})
+            now = time.monotonic()
+            action = self.alarm.step(news, now)
+            sustained, shown, rev = self.alarm.level, self.alarm.shown, self.alarm.rev
+            why += [f"{LABELS[key]}: the current keeps going over {core.LIMIT_A} A and back"
+                    for key in self.alarm.swinging()]
+        # The display follows the user's interval; the alarm above doesn't.
+        if now - self.published >= self.interval - 0.005 or sustained != self.published_level:
+            self.published, self.published_level = now, sustained
+            self.updated.emit({
+                key: {**readings[key], "t": now, "level": min(levels[key], sustained)}
+                if key in readings else {"error": link.err}
+                for key, link in self.links.items()})
         if action == "show":
-            log.warning("alert level %d: %s", self.alarm.shown, "; ".join(why))
-            self.alert.emit({"level": self.alarm.shown, "why": why, "readings": readings})
+            log.warning("alert level %d: %s", shown, "; ".join(why))
+            self.alert.emit({"level": shown, "rev": rev, "why": why, "readings": readings})
         elif action == "shutdown":
             self.shutdown("critical alert unanswered: " + "; ".join(why))
 
@@ -907,61 +931,80 @@ class SettingsDialog(QDialog):
 
 
 class AlertDialog(QDialog):
-    """Stays on top without taking the keyboard, so typing in a game can't answer it."""
+    """Stays on top without taking the keyboard, so typing in a game can't answer it.
+
+    Only the Ignore button silences a critical alert. Esc and the close button hide it;
+    the countdown goes on and the tray opens it again.
+    """
 
     def __init__(self, info, monitor):
         super().__init__(None, Qt.WindowStaysOnTopHint | Qt.WindowTitleHint
                          | Qt.WindowCloseButtonHint | Qt.CustomizeWindowHint)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_DeleteOnClose)
-        self.monitor, critical = monitor, info["level"] == 2
-        self.setWindowTitle(("TEST - " if monitor.dry_run else "") + "GPU power connector "
-                            + ("CRITICAL" if critical else "warning"))
-        rows = []
-        for key, d in info["readings"].items():
-            pins = "   ".join(f"P{n} {a:.2f} A" for n, _, a in d["pins"])
-            rows.append(f"{'WireView' if key == 'wireview' else 'GPU sensor'}:  {pins}")
-        text = QLabel("<b>Abnormal current on the 12V-2x6 GPU power connector</b><br><br>"
-                      + "<br>".join("• " + w for w in info["why"]) + "<br><br>"
-                      + "<br>".join(rows)
-                      + "<br><br>The connector may overheat. Close the game or other load, shut "
-                        "down, and check the connector and the cable.<br>Shutting down closes all programs; unsaved work is lost.")
-        text.setWordWrap(True)
-        text.setMinimumWidth(500)
+        self.monitor, self.info = monitor, None
+        self.text = QLabel()
+        self.text.setWordWrap(True)
+        self.text.setMinimumWidth(500)
         self.countdown = QLabel()
         self.countdown.setStyleSheet("color:#d02020; font-weight:bold")
-        self.countdown.setVisible(critical)
-        off, ignore = QPushButton("Shut down now"), QPushButton("Ignore for 5 minutes")
-        off.clicked.connect(self.shut_down)
-        ignore.clicked.connect(self.reject)
-        for b in (off, ignore):
+        self.off, self.ignore = QPushButton("Shut down now"), QPushButton("Ignore for 5 minutes")
+        self.off.clicked.connect(self.shut_down)
+        self.ignore.clicked.connect(self.answer_ignore)
+        for b in (self.off, self.ignore):
             b.setAutoDefault(False)
             b.setFocusPolicy(Qt.NoFocus)
         buttons = QHBoxLayout()
         buttons.addStretch()
-        buttons.addWidget(off)
-        buttons.addWidget(ignore)
+        buttons.addWidget(self.off)
+        buttons.addWidget(self.ignore)
         box = QVBoxLayout(self)
-        box.addWidget(text)
+        box.addWidget(self.text)
         box.addWidget(self.countdown)
         box.addLayout(buttons)
+        self.wait = QTimer(self, interval=1000, singleShot=True,
+                           timeout=lambda: self.ignore.setEnabled(True))
         self.timer = QTimer(self, interval=250, timeout=self.tick)
         self.timer.start()
+        self.tell(info)
+
+    def tell(self, info):
+        """Shows this version of the alert, also in place of an earlier one."""
+        if self.info is not None:                   # nobody can have read the new text yet
+            self.ignore.setEnabled(False)
+            self.wait.start()
+        self.info, critical = info, info["level"] == 2
+        self.setWindowTitle(("TEST - " if self.monitor.dry_run else "") + "GPU power connector "
+                            + ("CRITICAL" if critical else "warning"))
+        rows = []
+        for key, d in info["readings"].items():
+            pins = "   ".join(f"P{n} {a:.2f} A" for n, _, a in d["pins"])
+            rows.append(f"{LABELS[key]}:  {pins}")
+        self.text.setText("<b>Abnormal current on the 12V-2x6 GPU power connector</b><br><br>"
+                          + "<br>".join("• " + w for w in info["why"]) + "<br><br>"
+                          + "<br>".join(rows)
+                          + "<br><br>The connector may overheat. Close the game or other load, shut "
+                            "down, and check the connector and the cable.<br>Shutting down closes all programs; unsaved work is lost.")
         self.tick()
 
     def tick(self):
-        left = self.monitor.seconds_left()
+        left, problem = self.monitor.seconds_left(), self.monitor.problem
+        self.countdown.setVisible(bool(problem) or self.info["level"] == 2)
         self.countdown.setText(
-            f"The PC shuts down in {math.ceil(left)} s unless you answer."
-            if left is not None else "The current has dropped back; the countdown is paused.")
+            "The PC could not be shut down. Turn it off by hand now!" if problem else
+            f"The PC shuts down in {math.ceil(left)} s unless you press Ignore."
+            if left is not None else "The current has dropped back; the countdown has stopped.")
 
     def shut_down(self):
-        self.setEnabled(False)
         self.monitor.shutdown("chosen by user")
-        self.setEnabled(True)
 
-    def reject(self):                               # Ignore, Esc or the close button
-        self.monitor.ignore()
+    def answer_ignore(self):
+        self.monitor.ignore(self.info["rev"])
+        self.close_quietly()
+
+    def reject(self):                               # Esc or the close button
+        if self.info["level"] < 2:                  # a warning never shuts down
+            self.monitor.ignore(self.info["rev"])
         self.close_quietly()
 
     def close_quietly(self):
@@ -1214,6 +1257,9 @@ class Tray(QObject):
         monitor.notice.connect(self.notify)
         self.timer = QTimer(self, interval=2000, timeout=self.redraw)   # shows stale data as such
         self.timer.start()
+        self.alert_info = None
+        self.reopen = QTimer(self, interval=REOPEN_MS, timeout=self.reopen_alert)
+        self.reopen.start()
         self.tray.show()
         self.offer = None
         self.newest.connect(self.on_newest)
@@ -1252,7 +1298,7 @@ class Tray(QObject):
         self.readout.refresh()
 
     def alarmed(self):
-        return self.dialog is not None or max(self.astral.level(), self.wv.level()) > 0
+        return self.dialog is not None or self.monitor.seconds_left() is not None or max(self.astral.level(), self.wv.level()) > 0
 
     def ask_update(self):
         version, target = self.readout.update_to, install_dir()
@@ -1359,16 +1405,27 @@ class Tray(QObject):
         self.readout.refresh()
 
     def on_alert(self, info):
+        self.alert_info = info
         if self.dialog is not None:
-            self.dialog.close_quietly()
-        self.dialog = AlertDialog(info, self.monitor)
+            self.dialog.tell(info)
+        else:
+            self.open_alert()
+        QApplication.beep()
+
+    def open_alert(self):
+        self.dialog = AlertDialog(self.alert_info, self.monitor)
         self.dialog.finished.connect(self.on_dialog_done)
         self.dialog.show()
-        QApplication.beep()
 
     def on_dialog_done(self):
         if self.sender() is self.dialog:
             self.dialog = None
+            self.reopen.start()
+
+    def reopen_alert(self):
+        """Every few seconds: is there a countdown that nobody can see?"""
+        if self.dialog is None and self.alert_info and self.monitor.seconds_left() is not None:
+            self.open_alert()
 
 
 # ------------------------------------------------------------ diagnostics ---
@@ -1423,7 +1480,10 @@ def main(argv=None):
         dialogs = []
 
         def show(info):
+            if dialogs:
+                return dialogs[-1].tell(info)
             dialogs.append(AlertDialog(info, monitor))
+            dialogs[-1].finished.connect(app.quit)
             dialogs[-1].show()
 
         def done():

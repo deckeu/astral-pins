@@ -2,9 +2,11 @@
 import argparse
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 import sys
+import time
 
 import pytest
 
@@ -12,6 +14,7 @@ if sys.platform == "win32":
     pytest.skip("Linux only", allow_module_level=True)
 
 HOT, COOL = (9.8, 2, 2, 2, 2, 2), (3,) * 6
+ALERTS = "told 1", "told 2", "poweroff"
 
 
 class Done(Exception):
@@ -24,6 +27,10 @@ def load():
     mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
     loader.exec_module(mod)
     return mod
+
+
+def only(events, *kinds):
+    return [e for e in events if e[1] in kinds]
 
 
 @pytest.fixture(autouse=True)
@@ -54,25 +61,46 @@ def test_sensor_read_and_fallback(monkeypatch, block):
 
 
 @pytest.fixture
-def run(monkeypatch, tmp_path):
+def run(tmp_path):
     mod = load()
 
-    def simulate(current, seconds, ms=1000, answer_at=None, spread=3):
-        """current(t) -> amps, or None for a failed read. Returns [(second, event)]."""
-        clock, events = [0.0], []
+    def simulate(current, seconds, ms=1000, spread=3, alert=None, answer=None, off=0, tray=True, at=None):
+        """current(t) -> amps, or None for a failed read. Returns [(second, event)].
+
+        alert: what an alert window does: None (stays open), its exit code, or "missing".
+        answer: (second, text it prints). off: the result of turning the PC off, or "hangs".
+        at: {second: function to call}."""
+        clock, events, at = [0.0], [], dict(at or {})
         (tmp_path / "watch.json").write_text(json.dumps({"interval_ms": ms, "max_spread_a": spread}))
 
-        class Dialog:
-            returncode = 1                          # "Ignore"
+        def note(what):
+            events.append((round(clock[0], 1), what))
+
+        class Window:
+            def __init__(self, cmd, **kw):
+                if alert == "missing":
+                    raise FileNotFoundError(cmd[0])
+                note("kdialog" if cmd[0] == "kdialog" else "window")
+                self.stdout, self.returncode = io.StringIO(), None
 
             def poll(self):
-                return 1 if answer_at is not None and clock[0] >= answer_at else None
+                if answer and clock[0] >= answer[0]:
+                    self.stdout, self.returncode = io.StringIO(answer[1]), 0
+                elif alert is not None:
+                    self.returncode = alert
+                return self.returncode
 
             def terminate(self):
                 pass
 
+        class Thread:                               # does its work at once
+            def __init__(self, target, args=(), daemon=None):
+                self.start = lambda: target(*args)
+
         def sleep(s):
             clock[0] += s
+            for when in [w for w in at if clock[0] >= w]:
+                at.pop(when)()
             if clock[0] > seconds:
                 raise Done
 
@@ -83,31 +111,47 @@ def run(monkeypatch, tmp_path):
             return [(i, 12.1, x) for i, x in enumerate(a)]
 
         def command(cmd, **kw):
-            events.append((round(clock[0], 1), cmd[1] if cmd[0] == "systemctl" else None))
-            return argparse.Namespace(returncode=0)
-        monkeypatch.setattr(mod, "CONFIG", str(tmp_path / "watch.json"))
-        monkeypatch.setattr(mod.time, "monotonic", lambda: clock[0])
-        monkeypatch.setattr(mod.time, "sleep", sleep)
-        monkeypatch.setattr(mod, "find_bus", lambda b: (1, 99))
-        monkeypatch.setattr(mod.os, "close", lambda fd: None)
-        monkeypatch.setattr(mod, "sample", sample)
-        monkeypatch.setattr(mod, "wireview_paths", lambda: [])
-        monkeypatch.setattr(mod, "write_state", lambda *a, **k: None)
-        monkeypatch.setattr(mod.subprocess, "run", command)
-        monkeypatch.setattr(mod, "show_dialog", lambda level, why, t: (
-            events.append((round(clock[0], 1), f"alert {level}")), Dialog())[1])
-        try:
-            mod.watch(argparse.Namespace(test_alert=False, bus=None, interval=None))
-        except Done:
-            pass
-        return [e for e in events if e[1]]
+            assert kw["timeout"] <= 10
+            text = " ".join(cmd)
+            if cmd[0] == "systemctl":
+                note(cmd[1])
+                if off == "hangs":
+                    raise mod.subprocess.TimeoutExpired(cmd, 10)
+                return argparse.Namespace(returncode=off, stderr="refused")
+            assert cmd[0] == "notify-send"
+            note("told failed" if "could not" in text else "told 2" if "CRITICAL" in text else "told 1")
+            if alert == "missing":
+                raise FileNotFoundError(cmd[0])
+
+        with pytest.MonkeyPatch.context() as mp:
+            for name, file in (("CONFIG", "watch.json"), ("ALERT_FILE", "alert.json"), ("CMD_FILE", "cmd"),
+                               ("STATE_FILE", "state.json"), ("WV_STATE_FILE", "wv.json")):
+                mp.setattr(mod, name, str(tmp_path / file))
+            mp.setattr(mod.write_state, "__defaults__", (str(tmp_path / "state.json"),))
+            mp.setattr(mod, "TRAY", __file__ if tray else str(tmp_path / "none"))
+            mp.setattr(mod.time, "monotonic", lambda: clock[0])
+            mp.setattr(mod.time, "sleep", sleep)
+            mp.setattr(mod, "find_bus", lambda b, known=False: (1, 99))
+            mp.setattr(mod.os, "close", lambda fd: None)
+            mp.setattr(mod, "sample", sample)
+            mp.setattr(mod, "wireview_paths", lambda: [])
+            mp.setattr(mod.subprocess, "run", command)
+            mp.setattr(mod.subprocess, "Popen", Window)
+            mp.setattr(mod.threading, "Thread", Thread)
+            mp.delenv("NOTIFY_SOCKET", raising=False)
+            try:
+                mod.watch(argparse.Namespace(test_alert=False, bus=None, interval=None))
+            except Done:
+                pass
+        return events
+    simulate.folder = tmp_path
     return simulate
 
 
 @pytest.mark.parametrize("ms", [16, 100, 500, 1000, 2000])
 def test_unanswered_alert_shuts_down_after_30s(run, ms):
-    (t1, a1), (t2, a2) = run(lambda t: HOT, 60, ms)
-    assert (a1, a2) == ("alert 2", "poweroff") and t1 <= 4 and 29.9 <= t2 - t1 <= 32
+    (t1, a1), (t2, a2), *_ = only(run(lambda t: HOT, 60, ms), *ALERTS)
+    assert (a1, a2) == ("told 2", "poweroff") and t1 <= 3 and 29.9 <= t2 - t1 <= 31
 
 
 def test_short_spike_is_ignored(run):
@@ -116,35 +160,102 @@ def test_short_spike_is_ignored(run):
 
 def test_old_alert_does_not_shut_down_on_one_bad_reading(run):
     events = run(lambda t: HOT if t < 5 or 300 <= t < 301 else COOL, 400)
-    assert events == [(2.0, "alert 2")]
+    assert only(events, *ALERTS) == [(2.0, "told 2")]
 
 
 def test_later_problem_gets_a_fresh_countdown(run):
-    events = run(lambda t: HOT if t < 5 or t >= 300 else COOL, 400)
-    assert events == [(2.0, "alert 2"), (332.0, "poweroff")]
+    events = only(run(lambda t: HOT if t < 5 or t >= 300 else COOL, 340), *ALERTS)
+    assert events == [(2.0, "told 2"), (332.0, "poweroff")]
 
 
 def test_ignore_keeps_quiet_for_five_minutes(run):
-    events = run(lambda t: HOT, 330, answer_at=10)
-    assert [e for _, e in events][:2] == ["alert 2", "alert 2"] and events[1][0] >= 310
+    events = only(run(lambda t: HOT, 330, answer=(10, "ignore 1")), *ALERTS)
+    assert [e for _, e in events][:2] == ["told 2", "told 2"] and events[1][0] >= 310
 
 
 def test_failed_read_does_not_cancel_the_countdown(run):
-    events = run(lambda t: None if t == 15 else HOT, 60)
-    assert [e for _, e in events] == ["alert 2", "poweroff"] and events[1][0] <= 34
+    events = only(run(lambda t: None if t == 15 else HOT, 41), *ALERTS)
+    assert [e for _, e in events] == ["told 2", "poweroff"] and events[1][0] <= 34
+
+
+def test_current_above_25_a_is_an_overcurrent_not_a_bad_reading(run):
+    events = only(run(lambda t: (31, 4, 4, 4, 4, 4), 40), *ALERTS)
+    assert [e for _, e in events] == ["told 2", "poweroff"]
+
+
+def test_sensor_lost_during_the_countdown(run):
+    assert only(run(lambda t: HOT if t < 10 else None, 40), "poweroff")
+    assert not only(run(lambda t: COOL if t < 10 else None, 100), "poweroff", "told 2")
+
+
+@pytest.mark.parametrize("alert,tray", [("missing", True), ("missing", False), (-6, True), (-6, False),
+                                        (1, True), (1, False), (0, True)])
+def test_alert_that_fails_or_closes_does_not_stop_the_countdown(run, alert, tray):
+    events = run(lambda t: HOT, 41, alert=alert, tray=tray)
+    assert [t for t, _ in only(events, "poweroff")] == [32.0]
+    if alert != "missing":                          # it comes back, but not all the time
+        assert 5 <= len(only(events, "window", "kdialog")) <= 9
+    if alert in (-6, 1):
+        assert only(events, "kdialog")              # used if the window fails
+
+
+def test_kdialog_button_works(run):
+    assert only(run(lambda t: HOT, 8, alert=0, tray=False), "poweroff")[0][0] < 4
+
+
+@pytest.mark.parametrize("off", [1, "hangs"])
+def test_failure_to_turn_off_is_repeated_and_told_once(run, off):
+    events = run(lambda t: HOT, 65, off=off)
+    assert [t for t, _ in only(events, "poweroff")] == [32.0, 42.0, 52.0, 62.0]
+    assert len(only(events, "told failed")) == 1
+
+
+def test_failure_after_the_button_was_pressed(run):
+    events = only(run(lambda t: HOT, 60, off=1, answer=(10, "shutdown")), "poweroff")
+    assert events[0][0] <= 10.3 and len(events) > 3
+
+
+def test_ignore_from_the_command_line(run):
+    def request():
+        (run.folder / "cmd").write_text(json.dumps({"ignore": True, "ts": time.time()}))
+    events = run(lambda t: HOT, 200, tray=False, alert="missing", at={10: request})
+    assert only(events, *ALERTS) == [(2.0, "told 2")]
+
+
+def test_swinging_current_warns_but_never_shuts_down(run):
+    events = only(run(lambda t: HOT if t % 2 < 1.2 else (8,) * 6, 300), *ALERTS)
+    assert [e for _, e in events] == ["told 1"]
+
+
+def test_known_sensor_is_found_again_at_any_current(monkeypatch):
+    mod = load()
+    monkeypatch.setattr(mod, "open_bus", lambda n: 99)
+    monkeypatch.setattr(mod.os, "close", lambda fd: None)
+    monkeypatch.setattr(mod, "sample", lambda fd: [(i, 12.0, 31.0) for i in range(6)])
+    assert mod.find_bus(3) == (None, None) and mod.find_bus(3, known=True) == (3, 99)
+
+
+def test_systemd_hears_from_the_watchdog(monkeypatch, tmp_path):
+    mod = load()
+    with mod.socket.socket(mod.socket.AF_UNIX, mod.socket.SOCK_DGRAM) as s:
+        s.bind(str(tmp_path / "n"))
+        s.settimeout(2)
+        monkeypatch.setenv("NOTIFY_SOCKET", str(tmp_path / "n"))
+        mod.tell_systemd("WATCHDOG=1")
+        assert s.recv(99) == b"WATCHDOG=1"
 
 
 @pytest.mark.parametrize("amps,expected", [
     ((8.33,) * 6, []),                              # 600 W, shared evenly
-    ((9.3, 8, 8, 8, 8, 8), ["alert 2", "poweroff"]),
-    ((9, 3, 4, 3.5, 3, 4), ["alert 1"]),            # warns, but never shuts down by itself
-    ((4, 1, 1, 1, 1, 1), ["alert 1"]),
+    ((9.3, 8, 8, 8, 8, 8), ["told 2", "poweroff"]),
+    ((9, 3, 4, 3.5, 3, 4), ["told 1"]),             # warns, but never shuts down by itself
+    ((4, 1, 1, 1, 1, 1), ["told 1"]),
 ])
 def test_scenarios(run, amps, expected):
-    assert [e for _, e in run(lambda t: amps, 120)] == expected
+    assert [e for _, e in only(run(lambda t: amps, 41), *ALERTS)] == expected
 
 
-@pytest.mark.parametrize("spread,expected", [(1, ["alert 1"]), (2, ["alert 1"]), (2.5, []), ("x", [])])
+@pytest.mark.parametrize("spread,expected", [(1, ["told 1"]), (2, ["told 1"]), (2.5, []), ("x", [])])
 def test_maximum_difference_is_adjustable(run, spread, expected):
     events = run(lambda t: (5, 3, 4, 4, 4, 4), 20, spread=spread)
-    assert [e for _, e in events] == expected
+    assert [e for _, e in only(events, *ALERTS)] == expected

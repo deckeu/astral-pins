@@ -13,7 +13,8 @@ done
 systemctl --user daemon-reload
 rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/astral-pins"
 rm -f "${XDG_RUNTIME_DIR:-/tmp}"/astral-pins.json "${XDG_RUNTIME_DIR:-/tmp}"/wireview.json \
-      "${XDG_RUNTIME_DIR:-/tmp}"/wireview.cmd
+      "${XDG_RUNTIME_DIR:-/tmp}"/wireview.cmd "${XDG_RUNTIME_DIR:-/tmp}"/astral-pins.cmd \
+      "${XDG_RUNTIME_DIR:-/tmp}"/astral-pins-alert.json
 echo "User install removed."
 
 if [ "${1:-}" = "--system" ]; then

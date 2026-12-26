@@ -11,7 +11,7 @@ plus optional **Thermal Grizzly WireView Pro II** support.
 
 - **Live per-pin readings** from the ROG Astral's onboard current sensor (ITE IT8915FN,
   read over the NVIDIA driver's I2C buses), no root needed once access is granted.
-- **Watchdog** (systemd user service), checked every second, alert after about 2 s sustained:
+- **Watchdog** (systemd user service), checked 4 times a second, alert after about 2 s sustained:
 
   | Condition | Level |
   |---|---|
@@ -20,9 +20,12 @@ plus optional **Thermal Grizzly WireView Pro II** support.
   | highest and lowest pin differ by ≥ 3 A (adjustable from 1 to 8 A) | warning |
   | a pin below 11.4 V while total ≥ 10 A | warning |
   | WireView device fault flag set | warning |
+  | current keeps going over 9.2 A and back (about half of 10 s) | warning |
 
-  Alerts pop up a KDE dialog offering **Shut down now / Ignore**. An unanswered
-  **critical** alert powers the PC off after **30 s** if the problem is still present.
+  Alerts pop up a window offering **Shut down now / Ignore for 5 minutes**. An unanswered
+  **critical** alert powers the PC off after **30 s** if the problem is still present, or if the
+  sensor that reported it can't be read any more. Only *Ignore* stops that, for the pins shown;
+  a closed alert comes back. Shutting down closes all programs, so unsaved work is lost.
 - **Tray icon** (StatusNotifierItem): six live bars, one per pin; colored border on
   alerts. Left-click opens a popup *anchored to the icon* (Wayland layer-shell) with
   per-device cards: total power, per-pin bars with peaks and 8.8/9.2 A marks,
@@ -49,7 +52,7 @@ Other GPUs have no per-pin sensor; the WireView part works with any GPU.
 - Tray: PyGObject, GTK 3, gtk-layer-shell, pycairo
   - Fedora: `python3-gobject gtk3 gtk-layer-shell python3-cairo`
   - Debian/Ubuntu: `python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1`
-- Alert dialog: `kdialog` (KDE Plasma); notifications: `notify-send`
+- Alerts: a window of the tray program, or `kdialog` without it; notifications: `notify-send`
 
 Developed on Fedora Kinoite / Bazzite, KDE Plasma on Wayland.
 
@@ -73,6 +76,7 @@ Remove with `./uninstall.sh` (add `--system` to remove the udev rules too).
 astral-pins                   # live per-pin view in the terminal
 astral-pins --once            # one reading
 astral-pins --test-alert      # show the alert with fake data ("Shut down" is a dry run)
+astral-pins --ignore          # answer the open alert with Ignore
 astral-pins --wv-screen temp  # switch WireView display: main|simple|current|temp|status
 journalctl --user -u astral-pins -f
 ```
@@ -86,7 +90,8 @@ the mouse wheel to change the time axis (up to an hour) and double-click to rese
 
 *Settings* at the bottom right sets how often the PC measures, from 100 to 2000 ms, and how far two
 pins may differ before you get a warning, from 1 to 8 A (normally 3 A). An alert needs about 2 s of abnormal readings at any setting. The Astral's sensor has a new value
-only twice a second, so it is read at most 5 times a second.
+only twice a second, so it is read at most 5 times a second. For the alerts it is always read at least
+4 times a second; a WireView follows your setting.
 
 Each point in a graph is the highest reading of its slice of time (one second in the 2-minute
 view), so short peaks stay visible. An outage of the sensor shows as a gap. The numbers and bars settle twice a second on the average of the

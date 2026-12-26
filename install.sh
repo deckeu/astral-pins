@@ -36,7 +36,7 @@ if [ "$TRAY" = 1 ]; then
     TRAY=0
   fi
 fi
-command -v kdialog >/dev/null && ok "kdialog (alert dialog)" || warn "kdialog not found - alert dialogs need it (KDE Plasma)"
+command -v kdialog >/dev/null && ok "kdialog (alert dialog)" || warn "kdialog not found - without it, alerts need the tray program"
 command -v notify-send >/dev/null && ok "notify-send" || warn "notify-send not found - no desktop notifications"
 
 if [ "$SYSTEM" = 1 ]; then

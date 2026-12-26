@@ -4,8 +4,9 @@ No Windows or UI imports here, so everything in this file can be tested anywhere
 The limits and the WireView frame layout match the Linux version (../astral-pins).
 """
 import struct
+from collections import deque
 
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 # ----------------------------------------------------------------- limits ---
 # 600 W is 50 A, so 8.3 A per pin is normal at full load. The contacts are rated 9.2-9.5 A,
@@ -18,7 +19,13 @@ VSAG_V = 11.4                  # pin voltage below this under load = bad contact
 VSAG_MIN_TOTAL_A = 10.0
 REALERT_S = 300                # after "Ignore", stay quiet this long
 AUTO_SHUTDOWN_S = 30           # unanswered critical alert -> power off
-CALM_RESET_S = 10              # this long without a critical reading restarts the countdown
+CALM_RESET_S = 10              # this long without a critical reading ends the countdown
+LOST_SHUTS_DOWN = True # a sensor that is lost during a critical alert counts as critical
+RETRY_S = 10           # if the PC is still on after a shutdown, try again
+SWING_WINDOW_S, SWING_S = 10, 4.5       # over the limit for this much of the window: warning
+MAX_SPAN_S = 2.5       # one reading never stands for more time than this
+FORGET_S = 5           # no reading for this long: earlier ones say nothing about now
+PROTECT_S = 0.25       # the limits are checked at least this often, whatever the interval
 
 
 # ------------------------------------------------------- ROG Astral sensor ---
@@ -38,9 +45,8 @@ def decode_astral(raw):
 
 
 def plausible(pins):
-    """Reject garbage (e.g. all 0xFF) without rejecting real over-currents."""
-    return (any(10.5 <= v <= 13.5 for _, v, _ in pins)
-            and all(v <= 16 and a <= 30 for _, v, a in pins))
+    """Reject garbage (all 0xFF is 65 V) by its voltage only: a high current may be real."""
+    return any(10.5 <= v <= 13.5 for _, v, _ in pins) and all(v <= 16 for _, v, _ in pins)
 
 
 # -------------------------------------------------------- WireView Pro II ---
@@ -103,81 +109,167 @@ def uneven(pins, spread_a=SPREAD_A):
 
 
 def assess(pins, faults=(), spread_a=SPREAD_A):
-    """Return (level, reasons). level: 0 ok, 1 warning, 2 critical."""
-    amps = [a for *_, a in pins]
-    total = sum(amps)
-    level, why = 0, []
+    """Return (level, reasons, {fault: level}). level: 0 ok, 1 warning, 2 critical."""
+    total = sum(a for *_, a in pins)
+    found, why = {}, []
     for p, v, a in pins:
         if a >= LIMIT_A:
-            level = 2
+            found[f"pin {p}"] = 2
             why.append(f"pin {p} at {a:.2f} A (limit {LIMIT_A} A)")
         elif a >= WARN_A:
-            level = max(level, 1)
+            found[f"pin {p}"] = 1
             why.append(f"pin {p} at {a:.2f} A (warning {WARN_A} A)")
         if total >= VSAG_MIN_TOTAL_A and v < VSAG_V:
-            level = max(level, 1)
+            found[f"voltage {p}"] = 1
             why.append(f"pin {p} voltage down to {v:.2f} V")
     odd = uneven(pins, spread_a)
     if odd:
-        level = max(level, 1)
+        found["uneven"] = 1
         why += [odd, "probably a bad contact, a pin not fully inserted or a damaged cable"]
     for f in faults:
-        level = max(level, 1)
+        found[f"device {f}"] = 1
         why.append(f"device fault: {f}")
-    return level, why
+    return max(found.values(), default=0), why, found
 
 
 class Alarm:
     """Decides when to show the alert and when to shut down.
 
-    Call step() once per sample with a monotonic time; it returns the action to
-    take: None, "show" (open or replace the alert at self.shown) or "shutdown".
-    Call answer_ignore() when the user dismisses the alert.
+    Call step() with every new reading and a monotonic time; it returns the action to
+    take: None, "show" (open or update the alert) or "shutdown" (again every
+    RETRY_S while the problem lasts, in case the PC doesn't turn off).
+    Call answer_ignore() only when the user pressed Ignore.
+
+    A critical alert has one deadline. More faults don't move it; it ends when every sensor
+    that was critical has been fine for CALM_RESET_S without a gap, or by Ignore.
     """
 
     def __init__(self):
-        self.runs = {1: (0, 0.0), 2: (0, 0.0)}  # samples in a row at >= level, and since when
-        self.level = 0                  # current level once it has lasted
+        self.sensors = {}
+        self.level = 0                  # current level once it has lasted, even if ignored
         self.shown = 0                  # level of the open alert, 0 = none
-        self.quiet_until = {1: 0.0, 2: 0.0}
-        self.countdown_from = None      # when the running countdown started
-        self.last_crit = None
+        self.deadline = None            # when an open critical alert turns the PC off
+        self.next_try = 0.0
+        self.quiet_until = {}           # "warnings" or (sensor, fault) -> time
+        self.rev = 0                    # number of the latest version of the alert ...
+        self.told = {}                  # ... the faults in it ...
+        self.versions = {}              # ... and in the earlier ones
 
     def seconds_left(self, now):
-        if self.shown != 2 or self.countdown_from is None:
+        if self.shown != 2 or self.deadline is None:
             return None
-        return max(0, AUTO_SHUTDOWN_S - (now - self.countdown_from))
+        return max(0, self.deadline - now)
 
-    def answer_ignore(self, now):
-        if self.shown:
-            self.quiet_until[1] = now + REALERT_S
-            if self.shown == 2:
-                self.quiet_until[2] = now + REALERT_S
-        self.shown, self.countdown_from = 0, None
+    def answer_ignore(self, now, rev=None):
+        """Silences what version rev of the alert named: warnings as a whole, critical
+        faults one by one. Anything newer raises a new alert."""
+        if not self.shown:
+            return
+        self.quiet_until["warnings"] = now + REALERT_S
+        for fault, level in self.versions.get(self.rev if rev is None else rev, {}).items():
+            if level == 2:
+                self.quiet_until[fault] = now + REALERT_S
+        self.shown, self.deadline, self.told, self.versions = 0, None, {}, {}
+        for s in self.sensors.values():
+            s.forget_alert()
 
-    def step(self, level, now):
-        """level is 0-2, or None when no sensor could be read this time."""
-        if level is None:
-            return None                 # unknown: neither calm nor critical
-        lvl = 0
-        for k, (n, since) in self.runs.items():
-            n, since = (n + 1, since if n else now) if level >= k else (0, now)
-            self.runs[k] = n, since
+    def swinging(self):
+        """The sensors whose current keeps going over the limit and back."""
+        return [name for name, s in self.sensors.items() if s.swings and s.level < 2]
+
+    def step(self, readings, now):
+        """readings: {sensor: {fault: level 1 or 2}}, or None for a sensor that can't be read.
+        Leave out a sensor that has nothing new."""
+        for name, faults in readings.items():
+            s = self.sensors.setdefault(name, SensorState())
+            if faults is None:
+                s.missed(now)
+                continue
+            s.add(faults, {f: lv for f, lv in faults.items() if now >= self.quiet_until.get(
+                "warnings" if lv == 1 else (name, f), 0)}, now)
+            if s.swings and now < self.quiet_until.get("warnings", 0):
+                s.wanted = s.wanted if s.wanted == 2 else 0
+        sensors = self.sensors.values()
+        self.level = max((s.level for s in sensors), default=0)
+        wanted = max((s.wanted for s in sensors), default=0)
+        for s in sensors:
+            s.involved |= s.wanted == 2
+        if self.deadline is not None and all(
+                s.calm_since is not None and now - s.calm_since >= CALM_RESET_S
+                for s in sensors if s.involved):
+            self.deadline = None        # calmed down: a later problem starts afresh
+            for s in sensors:
+                s.involved = False
+
+        if self.deadline is not None and now >= self.next_try and any(
+                s.wanted == 2 and (LOST_SHUTS_DOWN or not s.lost) for s in sensors):
+            self.next_try = now + RETRY_S
+            return "shutdown"
+        faults = {(name, f): lv for name, s in self.sensors.items() for f, lv in s.active.items()}
+        news = wanted > self.shown or self.shown == 2 and any(
+            lv == 2 and self.told.get(f) != 2 for f, lv in faults.items())
+        self.shown = max(self.shown, wanted)
+        if wanted == 2 and self.deadline is None:
+            self.deadline = self.next_try = now + AUTO_SHUTDOWN_S
+        if not news:
+            return None
+        self.told = {f: max(lv, self.told.get(f, 0)) for f, lv in {**self.told, **faults}.items()}
+        self.rev += 1
+        self.versions[self.rev] = self.told
+        return "show"
+
+
+class SensorState:
+    """What Alarm remembers about one sensor."""
+
+    def __init__(self):
+        self.last = None                # time of the last reading
+        self.level = 0                  # level that has lasted
+        self.lost = False
+        self.over = deque()             # (time, seconds) above the limit, for swings
+        self.forget_alert()
+
+    def forget_alert(self):
+        self.runs = {}                  # (ignored too?, level) -> readings in a row, since when
+        self.active = {}                # latest faults that aren't ignored
+        self.wanted = 0                 # level that has lasted and isn't ignored
+        self.involved = False           # was critical during this alert
+        self.swings = False
+        self.calm_since = None
+        self.over.clear()
+
+    def missed(self, now):
+        """No reading: neither calm nor critical. A sensor that got lost while it was critical
+        stays critical; anything else is forgotten after a while."""
+        self.lost, self.calm_since = True, None
+        if self.last is not None and now - self.last > FORGET_S and self.wanted < 2:
+            involved = self.involved
+            self.forget_alert()
+            self.level, self.involved = 0, involved
+
+    def lasting(self, ignored_too, faults, now):
+        top, lasting = max(faults.values(), default=0), 0
+        for k in (1, 2):
+            n, since = self.runs.get((ignored_too, k), (0, now))
+            n, since = (n + 1, since if n else now) if top >= k else (0, now)
+            self.runs[ignored_too, k] = n, since
             if n >= SUSTAIN and now - since >= SUSTAIN_S:
-                lvl = k
-        self.level = lvl
-        if level == 2:
-            self.last_crit = now
-        elif self.last_crit is not None and now - self.last_crit >= CALM_RESET_S:
-            self.countdown_from = None  # calmed down: a later spike starts afresh
+                lasting = k
+        return lasting
 
-        if lvl > self.shown and now >= self.quiet_until[lvl]:
-            self.shown = lvl
-            self.countdown_from = now if lvl == 2 else None
-            return "show"
-        if self.shown == 2 and lvl == 2:
-            if self.countdown_from is None:
-                self.countdown_from = now
-            elif now - self.countdown_from >= AUTO_SHUTDOWN_S:
-                return "shutdown"
-        return None
+    def add(self, faults, active, now):
+        # A reading stands for the time since the one before, unless some were missed.
+        span = 0 if self.lost or self.last is None else min(now - self.last, MAX_SPAN_S)
+        self.last, self.lost, self.active = now, False, active
+        self.level = self.lasting(True, faults, now)
+        self.wanted = self.lasting(False, active, now)
+        if 2 in active.values():
+            self.over.append((now, span))
+            self.calm_since = None
+        elif self.calm_since is None:
+            self.calm_since = now
+        while self.over and self.over[0][0] <= now - SWING_WINDOW_S:
+            self.over.popleft()
+        self.swings = sum(s for _, s in self.over) >= SWING_S
+        if self.swings:                 # only a warning: not proven against real loads yet
+            self.level, self.wanted = max(self.level, 1), max(self.wanted, 1)

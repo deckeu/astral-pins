@@ -175,7 +175,9 @@ class WireView:
 
 
 class Link:
-    """Keeps one device connected. poll() returns a reading or None, and never raises."""
+    """Keeps one device connected. poll() returns a reading or None, and never raises.
+
+    fresh tells whether the last poll() asked the device or returned the reading before."""
     MAX_FAILS = 3
 
     def __init__(self, name, factory, retry_s, every_s=0):
@@ -183,7 +185,7 @@ class Link:
         self.name, self.factory, self.retry_s, self.every_s = name, factory, retry_s, every_s
         self.last, self.last_t = None, 0.0
         self.dev, self.err, self.fails, self.next_try = None, "connecting", 0, 0.0
-        self._logged = None
+        self._logged, self.fresh = None, True
 
     def _note(self, msg):
         if msg != self._logged:                 # one line per change, not one per second
@@ -191,6 +193,7 @@ class Link:
             log.info("%s: %s", self.name, msg)
 
     def poll(self):
+        self.fresh = True
         try:
             if self.dev is None:
                 if time.monotonic() < self.next_try:
@@ -203,6 +206,8 @@ class Link:
             if self.last is None or now - self.last_t >= self.every_s - 0.005:
                 self.last = self.dev.read()
                 self.last_t = now
+            else:
+                self.fresh = False
             self.fails, self.err = 0, None
             return self.last
         except Exception as e:

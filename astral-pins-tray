@@ -43,7 +43,7 @@ KEEP = 7500             # samples kept: an hour at 1 s, 12 minutes at 100 ms
 REPEAT_S = 0.9          # a repeated value is stored only this often, so that graphs show
                         # a line between two new values instead of steps
 GAP_S = 6               # nothing measured for this long: leave a gap in the graph
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 GREEN, AMBER, RED, GREY = (0.30, 0.80, 0.40), (1.0, 0.70, 0.15), (0.95, 0.25, 0.25), (0.45, 0.45, 0.45)
 BLUE = (0.42, 0.67, 0.95)
@@ -1408,9 +1408,102 @@ class Tray:
         return True
 
 
+# ------------------------------------------------------------ alert window ---
+class AlertWindow(Gtk.Window):
+    """The watchdog's alert, in its own process. Shows what the watchdog writes to a file.
+
+    Prints "ignore <version>" or "shutdown" if a button is pressed. Anything else, a crash
+    included, is no answer: the watchdog goes on counting and opens the window again.
+    """
+
+    def __init__(self, path):
+        super().__init__(title="astral-pins")
+        self.path, self.info, self.answer, self.missing = path, None, None, 0
+        if GtkLayerShell.is_supported():            # above games, and never takes the keyboard
+            GtkLayerShell.init_for_window(self)
+            GtkLayerShell.set_namespace(self, "astral-pins-alert")
+            GtkLayerShell.set_layer(self, GtkLayerShell.Layer.OVERLAY)
+            GtkLayerShell.set_keyboard_mode(self, GtkLayerShell.KeyboardMode.NONE)
+        else:
+            self.set_keep_above(True)
+            self.set_accept_focus(False)
+            self.set_position(Gtk.WindowPosition.CENTER)
+        self.connect("destroy", lambda *a: Gtk.main_quit())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=20)
+        self.text, self.left = (Gtk.Label(xalign=0, wrap=True, max_width_chars=80) for _ in "ab")
+        buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
+        self.off = Gtk.Button(label="Shut down now")
+        self.ignore = Gtk.Button(label="Ignore for 5 minutes")
+        self.off.connect("clicked", lambda b: self.done("shutdown"))
+        self.ignore.connect("clicked", lambda b: self.done(f"ignore {self.info['rev']}"))
+        for b in (self.off, self.ignore):
+            b.set_can_focus(False)
+            buttons.add(b)
+        for w in (self.text, self.left, buttons):
+            box.add(w)
+        self.add(box)
+        self.refresh()
+        GLib.timeout_add(200, self.refresh)
+
+    def done(self, answer):
+        self.answer = answer
+        self.destroy()
+
+    def refresh(self):
+        try:
+            with open(self.path) as f:
+                info = json.load(f)
+        except (OSError, ValueError):
+            info = None
+        if info is None:                            # the watchdog has closed the alert or ended
+            self.missing += 1
+            if self.missing >= 10:
+                self.destroy()
+                return False
+            return True
+        self.missing = 0
+        if self.info is None or info["rev"] != self.info["rev"]:
+            if self.info is not None:               # nobody can have read the new text yet
+                self.ignore.set_sensitive(False)
+                GLib.timeout_add(1000, lambda: self.ignore.set_sensitive(True))
+            esc = GLib.markup_escape_text
+            self.text.set_markup(
+                f"<b><big>{esc(info['title'])}</big></b>\n\nAbnormal current on the 12V-2x6 GPU power "
+                "connector:\n" + "\n".join("• " + esc(w) for w in info["why"])
+                + f"\n\n<tt>{esc(info['tables'])}</tt>\n\nThe connector may overheat. Close the game or "
+                "other load, shut down, and check the connector and the cable.")
+        self.info = info
+        if info.get("problem"):
+            left = "The PC could not be shut down. Turn it off by hand now!"
+        elif info["level"] < 2:
+            left = ""
+        elif info.get("deadline") is None:
+            left = "The current has dropped back; the countdown has stopped."
+        else:
+            left = (f"The PC shuts down in {max(0, math.ceil(info['deadline'] - time.monotonic()))} s "
+                    "unless you press Ignore.")
+        self.left.set_markup(f"<span foreground='#e04040'><b>{left}</b></span>")
+        return True
+
+
+def show_alert(path):
+    if not Gtk.init_check(sys.argv)[0]:
+        return 3
+    w = AlertWindow(path)
+    if w.info is None:
+        return 0
+    w.show_all()
+    Gtk.main()
+    if w.answer:
+        print(w.answer, flush=True)
+    return 0
+
+
 def main():
     if sys.argv[1:2] == ["--apply-update"]:
         sys.exit(not apply_update(sys.argv[2]))
+    if sys.argv[1:2] == ["--alert"]:
+        sys.exit(show_alert(sys.argv[2]))
     app = Gtk.Application(application_id="org.astralpins.Tray")
     holder = {}
 
