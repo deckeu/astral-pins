@@ -5,8 +5,8 @@
 #   ./install.sh            user install: programs + systemd user services
 #   ./install.sh --system   also install udev rules + i2c-dev autoload (sudo)
 #   ./install.sh --no-tray  skip the tray icon service; alerts then need kdialog
-#   ./install.sh --headless no tray, and accept that no alert window can open: a critical
-#                           alert is only answered with "astral-pins --ignore"
+#   ./install.sh --headless like --no-tray, but kdialog may be missing: then a critical alert
+#                           can only be answered with "astral-pins --ignore"
 set -euo pipefail
 cd "$(dirname "$0")"
 

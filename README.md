@@ -67,8 +67,9 @@ tar xzf astral-pins-*-linux.tar.gz && cd astral-pins-*/
 `astral-pins` and `astral-pins-tray` systemd **user** services. If OpenRGB's or
 ddcutil's udev rules already give you `/dev/i2c-*` access, `--system` is only needed
 for the WireView. Use `--no-tray` to skip the tray; alerts then need
-`kdialog`. `--headless` installs without either: a critical alert is then only a notification,
-and the PC shuts down after 30 s unless you run `astral-pins --ignore`.
+`kdialog`. `--headless` skips the tray too, but also installs if `kdialog` is missing (it is still
+used if you have it). Without it, a critical alert is only a notification, and the PC shuts down
+after 30 s unless you run `astral-pins --ignore`.
 
 Remove with `./uninstall.sh` (add `--system` to remove the udev rules too).
 
