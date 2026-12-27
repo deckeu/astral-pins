@@ -382,6 +382,7 @@ class Alarm:
         self.deadline = None            # when an open critical alert turns the PC off
         self.next_try = 0.0
         self.last_critical = 0.0
+        self.renewed = False            # a new problem began long after the one of the alert
         self.quiet_until = {}           # "warnings" or (sensor, fault) -> time
         self.rev = 0                    # number of the latest version of the alert ...
         self.told = {}                  # ... the faults in it ...
@@ -404,21 +405,29 @@ class Alarm:
             if level == 2:
                 self.quiet_until[fault] = now + REALERT_S
         self.close()
+        for s in self.sensors.values():
+            s.forget_alert()
         return True
 
     def close(self):
         self.shown, self.deadline, self.told, self.versions = 0, None, {}, {}
+        self.renewed = False
         for s in self.sensors.values():
-            s.forget_alert()
+            s.involved = False
 
     def calmed_down(self, now):
         return all(s.calm_since is not None and now - s.calm_since >= CALM_RESET_S
                    for s in self.sensors.values() if s.involved)
 
-    def stale(self, now):
-        """The last critical reading is long ago, and the sensors were fine after it."""
-        return now - self.last_critical >= CALM_RESET_S and not any(
-            s.hot and (LOST_SHUTS_DOWN or not s.lost) for s in self.sensors.values() if s.involved)
+    def missing(self, readings):
+        """Is a sensor of this alert still lost? Then no other sensor can end the alert."""
+        return LOST_SHUTS_DOWN and any(s.involved and s.lost and readings.get(name) is None
+                                       for name, s in self.sensors.items())
+
+    def stale(self, readings, now):
+        """The last critical reading is long ago, and every sensor was fine after it."""
+        return now - self.last_critical >= CALM_RESET_S and not self.missing(readings) and not any(
+            s.involved and s.hot and (LOST_SHUTS_DOWN or not s.lost) for s in self.sensors.values())
 
     def swinging(self):
         """The sensors whose current keeps going over the limit and back."""
@@ -429,11 +438,9 @@ class Alarm:
         Leave out a sensor that has nothing new."""
         active = {name: {f: lv for f, lv in faults.items() if now >= self.quiet_until.get(
             "warnings" if lv == 1 else (name, f), 0)} for name, faults in readings.items() if faults}
-        ended = False
         if any(2 in found.values() for found in active.values()):
-            if self.deadline is not None and self.stale(now):
-                self.close()
-                ended = True
+            if self.deadline is not None and self.stale(readings, now):
+                self.renewed = True             # if it lasts, it is a new problem
             self.last_critical = now
         for name, faults in readings.items():
             s = self.sensors.setdefault(name, SensorState())
@@ -450,6 +457,11 @@ class Alarm:
             s.involved |= s.wanted == 2
         if self.deadline is not None and self.calmed_down(now):
             self.close()
+            for s in sensors:
+                s.forget_alert()
+            return "ended"
+        if self.renewed and wanted == 2 and not self.missing(readings):
+            self.close()                        # the next step opens the new alert
             return "ended"
 
         if self.deadline is not None and now >= self.next_try and any(
@@ -457,13 +469,15 @@ class Alarm:
             self.next_try = now + RETRY_S
             return "shutdown"
         faults = {(name, f): lv for name, s in self.sensors.items() for f, lv in s.active.items()}
-        news = wanted > self.shown or self.shown == 2 and any(
+        # A new problem gets its own alert once it has lasted, so it isn't added to the old one.
+        add = self.shown == 2 and not (self.renewed and not self.missing(readings))
+        news = wanted > self.shown or add and any(
             lv == 2 and self.told.get(f) != 2 for f, lv in faults.items())
         self.shown = max(self.shown, wanted)
         if wanted == 2 and self.deadline is None:
             self.deadline = self.next_try = now + AUTO_SHUTDOWN_S
         if not news:
-            return "ended" if ended else None
+            return None
         self.told = {f: max(lv, self.told.get(f, 0)) for f, lv in {**self.told, **faults}.items()}
         self.rev += 1
         self.versions[self.rev] = self.told

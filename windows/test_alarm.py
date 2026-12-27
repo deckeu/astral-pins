@@ -31,24 +31,50 @@ def test_missing_readings_are_no_recovery():
 
 
 def test_new_fault_does_not_inherit_an_old_deadline(monkeypatch):
-    late = [2] * 4 + [0] + [None] * 55 + ["2"] * 33
+    late = [2] * 4 + [0] + [None] * 55 + ["2"] * 34
     monkeypatch.setattr(core, "LOST_SHUTS_DOWN", False)
-    assert run(core.Alarm(), late) == [(2, "show"), (60, "ended"), (62, "show"), (92, "shutdown")]
+    assert run(core.Alarm(), late) == [(2, "show"), (62, "ended"), (63, "show"), (93, "shutdown")]
     late[4] = 2                                     # lost while critical: the same
-    assert run(core.Alarm(), late) == [(2, "show"), (60, "ended"), (62, "show"), (92, "shutdown")]
+    assert run(core.Alarm(), late) == [(2, "show"), (62, "ended"), (63, "show"), (93, "shutdown")]
 
 
 def test_sensor_lost_before_it_had_recovered_counts_as_critical():
-    events = run(core.Alarm(), [2] * 4 + [0] + [None] * 55 + ["2"] * 33)
+    events = run(core.Alarm(), [2] * 4 + [0] + [None] * 55 + ["2"] * 34)
     assert events[:2] == [(2, "show"), (32, "shutdown")]
-    assert events[-3:] == [(60, "ended"), (62, "show"), (92, "shutdown")]
+    assert events[-3:] == [(62, "ended"), (63, "show"), (93, "shutdown")]
 
 
 def test_fine_sensor_with_gaps_neither_shuts_down_nor_hurries_a_new_fault():
     gaps = [2] * 4 + [None if t % 5 == 0 else 0 for t in range(4, 100)]
     assert run(core.Alarm(), gaps) == [(2, "show")]
-    assert run(core.Alarm(), gaps + [2] * 33) == [(2, "show"), (100, "ended"), (102, "show"),
-                                                  (132, "shutdown")]
+    assert run(core.Alarm(), gaps + [2] * 34) == [(2, "show"), (102, "ended"), (103, "show"),
+                                                  (133, "shutdown")]
+
+
+@pytest.mark.parametrize("spike", [None, 6, 13, 14, 20, 31, 32, 33, 45])
+@pytest.mark.parametrize("last", [0, 2])
+def test_spike_of_one_sensor_does_not_end_the_alert_of_a_lost_one(spike, last):
+    levels = [{"a": 2 if t < 4 else last if t == 4 else None, "w": 2 if t == spike else 0}
+              for t in range(55)]
+    assert [t for t, e in run(core.Alarm(), levels) if e == "shutdown"] == [32, 42, 52]
+    assert "ended" not in [e for _, e in run(core.Alarm(), levels)]
+
+
+def test_nothing_another_sensor_reads_ends_the_alert_of_a_lost_one():
+    rnd = random.Random(2)
+    for _ in range(3000):
+        odds = rnd.choice([(8, 1, 1, 1), (1, 0, 8, 1), (3, 1, 3, 3), (30, 0, 1, 0)])
+        w = rnd.choices([0, 1, "3", None], odds, k=55)
+        lost_at = rnd.randrange(4, 12)
+        levels = [{"a": 2 if t < 4 else 0 if t < lost_at else None, "w": w[t]} for t in range(55)]
+        events = run(core.Alarm(), levels)
+        assert [t for t, e in events if e == "shutdown"] == [32, 42, 52], (lost_at, w)
+
+
+def test_one_spike_does_not_end_an_alert():
+    a = core.Alarm()
+    run(a, [2] * 4 + [0, None, 0, 0, None, 0, 0, 0, None, 0, 2, 0])
+    assert a.shown == 2 and a.deadline == 32
 
 
 def test_recovered_alert_is_closed_completely():
@@ -137,7 +163,7 @@ def test_time_without_readings_is_not_time_over_the_limit():
 def test_random_readings_never_break_the_rules():
     rnd = random.Random(1)
     for _ in range(1500):
-        a, good, hot = core.Alarm(), 0, 0
+        a, good, hot, pause = core.Alarm(), 0, 0, False
         phases = [rnd.choice(["1", "2", "12", 0, 0, 1, None]) for _ in range(12)]
         for t in range(150):
             x = phases[t // 13] if rnd.random() < .8 else rnd.choice(phases)
@@ -145,8 +171,10 @@ def test_random_readings_never_break_the_rules():
             did = [e for _, e in run(a, [x], t)]
             good = good + 1 if x in (0, 1) else 0
             if before is not None:                  # the deadline never moves, it only ends
-                assert a.deadline == before or a.deadline is None and (
-                    good > core.CALM_RESET_S or t - hot >= core.CALM_RESET_S)
+                pause = pause or isinstance(x, str) and t - hot >= core.CALM_RESET_S
+                assert a.deadline == before or a.deadline is None and (good > core.CALM_RESET_S or pause)
+            else:
+                pause = False
             hot = t if isinstance(x, str) else hot
             if "shutdown" in did:
                 assert before is not None and t >= before and x not in (0, 1)
