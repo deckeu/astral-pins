@@ -22,6 +22,8 @@ Fixes to the protection, on Linux and Windows:
 
 Also new, on Linux, Windows and Android: the area below the graph lines is filled.
 
+Fixed (Windows): the popup sits on the taskbar. It floated above it if the icon was among the hidden ones.
+
 ## 1.4.0 — 2026-12-24
 
 - New limits: critical from 9.2 A per pin (was 9.5), the lower end of what the contacts are rated

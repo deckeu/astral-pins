@@ -504,6 +504,28 @@ def render_icon(src, level):
     return icon
 
 
+def beside_taskbar(w, h, anchor, full, area):
+    """(x, y, side) for a popup that touches the taskbar at side and is near anchor (the icon).
+
+    The icon can be in the overflow area, well away from the taskbar, so its position only counts
+    along the taskbar. full, area: the screen with and without the taskbar. If that hides itself
+    there is no such edge, and the popup goes next to the icon."""
+    c = anchor.center()
+    left, top, right, bottom = area.left(), area.top(), area.right() + 1, area.bottom() + 1
+    x = max(left + 8, min(c.x() - w // 2, right - w - 8))
+    y = max(top + 8, min(c.y() - h // 2, bottom - h - 8))
+    if bottom <= full.bottom():
+        return x, max(top, bottom - h), "bottom"
+    if top > full.top():
+        return x, top, "top"
+    if left > full.left():
+        return left, y, "left"
+    if right <= full.right():
+        return right - w, y, "right"
+    y = anchor.top() - h - 10 if c.y() > area.center().y() else anchor.bottom() + 10
+    return x, max(top + 8, min(y, bottom - h - 8)), None
+
+
 class Readout(QWidget):
     """The popup: one card per device. Qt.Popup makes it close on an outside click."""
     CW, BASE_H, EXTRA_H, FOOT_H = 400, 404, 290, 42
@@ -512,7 +534,7 @@ class Readout(QWidget):
         super().__init__(None, Qt.Popup | Qt.FramelessWindowHint | Qt.NoDropShadowWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.sources, self.settings, self.on_screen = sources, settings, on_screen
-        self.links, self.hidden_at, self.anchor = [], 0.0, None
+        self.links, self.hidden_at, self.anchor, self.side = [], 0.0, None, None
         self.phone = phone or Phone({}, print)
         self.update_to = None                       # number of a newer version
         self.updating = ""                          # progress while it is being installed
@@ -534,16 +556,12 @@ class Readout(QWidget):
         self.hidden_at = time.monotonic()
 
     def popup(self, anchor):
-        """Show next to anchor (the icon's global QRect), inside the work area."""
+        """Show at the taskbar, near anchor (the icon's global QRect)."""
         self.anchor = anchor
         w = self.CW * len(self.cards())
         h = self.BASE_H + (self.EXTRA_H if self.shown() else 0) + self.FOOT_H
-        c = anchor.center()
-        screen = QGuiApplication.screenAt(c) or QGuiApplication.primaryScreen()
-        area = screen.availableGeometry()
-        x = max(area.left() + 8, min(c.x() - w // 2, area.right() - w - 8))
-        y = anchor.top() - h - 10 if c.y() > area.center().y() else anchor.bottom() + 10
-        y = max(area.top() + 8, min(y, area.bottom() - h - 8))
+        screen = QGuiApplication.screenAt(anchor.center()) or QGuiApplication.primaryScreen()
+        x, y, self.side = beside_taskbar(w, h, anchor, screen.geometry(), screen.availableGeometry())
         self.setFixedSize(w, h)
         self.move(x, y)
         self.show()
@@ -625,7 +643,10 @@ class Readout(QWidget):
         p.setRenderHint(QPainter.Antialiasing)
         p.setPen(QPen(alpha(Qt.white, .12), 1))
         p.setBrush(BG)
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 12, 12)
+        # No border or round corners where it touches the taskbar: that part is outside the window.
+        out = {"left": (-14, 0, 0, 0), "top": (0, -14, 0, 0), "right": (0, 0, 14, 0),
+               "bottom": (0, 0, 0, 14)}.get(self.side, (0, 0, 0, 0))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5).adjusted(*out), 12, 12)
         self.links, self.tip = [], None
         for i, src in enumerate(self.cards()):
             if i:

@@ -543,6 +543,23 @@ def test_stacked_pins_add_up_to_one_measured_total(app, unit):
     assert mod.stack(0, [0] * 6, "W") == [0] * 6
 
 
+@pytest.mark.parametrize("icon", [(1066, 700), (1100, 764), (5, 764), (1270, 10)])
+@pytest.mark.parametrize("bar,side", [((0, 0, 0, 48), "bottom"), ((0, 48, 0, 0), "top"),
+                                      ((60, 0, 0, 0), "left"), ((0, 0, 60, 0), "right"),
+                                      ((0, 0, 0, 0), None)])
+@pytest.mark.parametrize("origin", [(0, 0), (-1280, 200)])
+def test_popup_touches_the_taskbar(app, icon, bar, side, origin):
+    mod, _ = app
+    full = mod.QRect(*origin, 1280, 800)
+    area = full.adjusted(bar[0], bar[1], -bar[2], -bar[3])
+    anchor = mod.QRect(full.x() + icon[0], full.y() + icon[1], 16, 24)
+    x, y, at = mod.beside_taskbar(400, 446, anchor, full, area)
+    r = mod.QRect(x, y, 400, 446)
+    assert at == side and area.contains(r)          # and never covers the taskbar
+    if side:
+        assert getattr(r, side)() == getattr(area, side)()
+
+
 def test_old_setting_still_opens_the_pin_graphs(app):
     mod, _ = app
     assert mod.Readout([mod.Source("astral")], {"pin_graphs": True}, print).shown() == "pins"
