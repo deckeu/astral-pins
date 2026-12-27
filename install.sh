@@ -71,6 +71,8 @@ echo "Installing for ${USER:-$(id -un)}"
 install -Dm755 astral-pins "$BIN/astral-pins"
 ok "$BIN/astral-pins"
 install -Dm644 systemd/astral-pins.service "$UNITS/astral-pins.service"
+# Without the tray (an old one may still be there) alerts are shown by kdialog.
+[ "$TRAY" = 1 ] || sed -i 's/^ExecStart=.* --watch$/& --no-window/' "$UNITS/astral-pins.service"
 install -Dm755 astral_phone.py "$BIN/astral-pins-phone"
 install -Dm644 systemd/astral-pins-phone.service "$UNITS/astral-pins-phone.service"
 ok "$BIN/astral-pins-phone (off until you turn it on)"

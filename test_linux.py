@@ -2,7 +2,6 @@
 import argparse
 import importlib.machinery
 import importlib.util
-import io
 import json
 import os
 import sys
@@ -64,10 +63,12 @@ def test_sensor_read_and_fallback(monkeypatch, block):
 def run(tmp_path):
     mod = load()
 
-    def simulate(current, seconds, ms=1000, spread=3, alert=None, answer=None, off=0, tray=True, at=None):
+    def simulate(current, seconds, ms=1000, spread=3, alert=None, answer=None, off=0, tray=True, at=None,
+                 no_window=False):
         """current(t) -> amps, or None for a failed read. Returns [(second, event)].
 
-        alert: what an alert window does: None (stays open), its exit code, or "missing".
+        alert: what an alert window does: None (stays open), its exit code, "missing", or
+        what a tray of 1.4.0 does: "old, running" (0, says nothing) or "old" (starts a tray).
         answer: (second, text it prints). off: the result of turning the PC off, or "hangs".
         at: {second: function to call}."""
         clock, events, at = [0.0], [], dict(at or {})
@@ -81,17 +82,25 @@ def run(tmp_path):
                 if alert == "missing":
                     raise FileNotFoundError(cmd[0])
                 note("kdialog" if cmd[0] == "kdialog" else "window")
-                self.stdout, self.returncode = io.StringIO(), None
+                r, self.pipe = os.pipe()
+                self.stdout, self.returncode = open(r, "rb"), None
+                self.old = str(alert).startswith("old") and cmd[0] != "kdialog"
+                if cmd[0] != "kdialog" and not self.old:
+                    os.write(self.pipe, b"ready\n")
 
             def poll(self):
-                if answer and clock[0] >= answer[0]:
-                    self.stdout, self.returncode = io.StringIO(answer[1]), 0
-                elif alert is not None:
+                if self.old:
+                    self.returncode = 0 if alert == "old, running" else None
+                elif answer and clock[0] >= answer[0]:
+                    if self.returncode is None:
+                        os.write(self.pipe, answer[1].encode())
+                    self.returncode = 0
+                elif isinstance(alert, int):
                     self.returncode = alert
                 return self.returncode
 
             def terminate(self):
-                pass
+                note("terminated")
 
         class Thread:                               # does its work at once
             def __init__(self, target, args=(), daemon=None):
@@ -142,7 +151,8 @@ def run(tmp_path):
             mp.setattr(mod.threading, "Thread", Thread)
             mp.delenv("NOTIFY_SOCKET", raising=False)
             try:
-                mod.watch(argparse.Namespace(test_alert=False, bus=None, interval=None))
+                mod.watch(argparse.Namespace(test_alert=False, bus=None, interval=None,
+                                             no_window=no_window))
             except Done:
                 pass
         return events
@@ -205,6 +215,18 @@ def test_alert_that_fails_or_closes_does_not_stop_the_countdown(run, alert, tray
         assert 5 <= len(only(events, "window", "kdialog")) <= 9
     if alert in (-6, 1):
         assert only(events, "kdialog")              # used if the window fails
+
+
+@pytest.mark.parametrize("alert,by", [("old", 7.3), ("old, running", 2.6)])
+def test_tray_of_an_older_version_is_replaced_by_kdialog(run, alert, by):
+    events = run(lambda t: HOT, 41, alert=alert)
+    assert len(only(events, "window")) == 1 and only(events, "poweroff") == [(32.0, "poweroff")]
+    assert len(only(events, "kdialog")) == 1 and only(events, "kdialog")[0][0] <= by
+
+
+def test_no_window_option(run):
+    events = run(lambda t: HOT, 20, no_window=True)
+    assert not only(events, "window") and len(only(events, "kdialog")) == 1
 
 
 def test_kdialog_button_works(run):

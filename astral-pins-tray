@@ -1412,7 +1412,8 @@ class Tray:
 class AlertWindow(Gtk.Window):
     """The watchdog's alert, in its own process. Shows what the watchdog writes to a file.
 
-    Prints "ignore <version>" or "shutdown" if a button is pressed. Anything else, a crash
+    Prints "ready" once it is on the screen, and "ignore <version>" or "shutdown" if a button
+    is pressed. Anything else, a crash
     included, is no answer: the watchdog goes on counting and opens the window again.
     """
 
@@ -1429,6 +1430,7 @@ class AlertWindow(Gtk.Window):
             self.set_accept_focus(False)
             self.set_position(Gtk.WindowPosition.CENTER)
         self.connect("destroy", lambda *a: Gtk.main_quit())
+        self.drawn = self.connect_after("draw", self.on_screen)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=20)
         self.text, self.left = (Gtk.Label(xalign=0, wrap=True, max_width_chars=80) for _ in "ab")
         buttons = Gtk.Box(spacing=8, halign=Gtk.Align.END)
@@ -1444,6 +1446,11 @@ class AlertWindow(Gtk.Window):
         self.add(box)
         self.refresh()
         GLib.timeout_add(200, self.refresh)
+
+    def on_screen(self, *a):
+        self.disconnect(self.drawn)
+        print("ready", flush=True)
+        return False
 
     def done(self, answer):
         self.answer = answer

@@ -16,7 +16,7 @@ Fixes to the protection, on Linux and Windows:
 - New warning for a current that keeps going over the limit and back. It never shuts down the PC.
 - The Astral's sensor is checked 4 times a second, whatever the measuring interval is.
 - Linux: the alert is a window that stays above games and doesn't take the keyboard. Without the
-  tray program, kdialog is used, and `astral-pins --ignore` answers the alert.
+  tray program, or with one of an older version, kdialog is used, and `astral-pins --ignore` answers the alert.
 - Linux: systemd restarts the watchdog if it hangs.
 
 ## 1.4.0 — 2026-12-24

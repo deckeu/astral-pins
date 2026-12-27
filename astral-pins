@@ -600,6 +600,7 @@ def table(pins):
 ALERT_FILE = os.path.join(RUN_DIR, "astral-pins-alert.json")    # what the alert window shows
 CMD_FILE = os.path.join(RUN_DIR, "astral-pins.cmd")             # astral-pins --ignore
 TRAY = os.path.join(os.path.dirname(os.path.realpath(__file__)), "astral-pins-tray")
+READY_S = 5            # the alert window must be on the screen by then, else kdialog is used
 REOPEN_S = 5           # an alert that closed without an answer comes back after this long
 
 
@@ -670,13 +671,15 @@ class AlertWindow:
     """The alert on the screen: a window of astral-pins-tray, or kdialog without it.
 
     Only an answer it prints counts. If it can't open, crashes or is closed, the
-    countdown goes on and the window comes back.
+    countdown goes on and the window comes back. The window prints "ready" once it is on the
+    screen; a program that doesn't, like the tray of an older version, is replaced by kdialog.
     """
 
-    def __init__(self, test=False):
+    def __init__(self, test=False, simple=False):
         self.file = ALERT_FILE + ".test" if test else ALERT_FILE
         self.proc, self.info, self.written, self.level = None, None, None, 0
-        self.simple = not os.path.exists(TRAY)
+        self.simple = simple or not os.path.exists(TRAY)
+        self.said, self.opened = b"", 0.0
         self.reopen_at, self.error = 0.0, None
 
     def show(self, level, rev, why, tables):
@@ -707,16 +710,25 @@ class AlertWindow:
             write_state(self.file, **info)
             self.written = info
         answer = None
-        if self.proc is not None and self.proc.poll() is not None:
+        if self.proc is not None:
+            ended = self.proc.poll() is not None
+            self._listen()
+            ready = self.simple or b"ready\n" in self.said
+            if not ready and (ended or now - self.opened >= READY_S):
+                print("the alert window doesn't open, using kdialog", flush=True)
+                self._end()
+                self.simple, self.reopen_at = True, now
+        if self.proc is not None and ended:
+            self.reopen_at = now + REOPEN_S
             answer = self._answer()
-            self.proc, self.reopen_at = None, now + REOPEN_S
+            self.proc = None
             if self.info.get("ended") and answer != "shutdown":
                 self.close()
                 return None
             if answer is None:
                 print("the alert closed without an answer", flush=True)
         elif self.proc is None and now >= self.reopen_at and (deadline is not None or self.level == 1):
-            self.reopen_at = now + REOPEN_S
+            self.reopen_at, self.opened = now + REOPEN_S, now
             self._open()
         return answer
 
@@ -734,14 +746,21 @@ class AlertWindow:
         else:
             cmd = [sys.executable, TRAY, "--alert", self.file]
         try:
-            self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+            self.proc, self.said = subprocess.Popen(cmd, stdout=subprocess.PIPE), b""
+            os.set_blocking(self.proc.stdout.fileno(), False)
         except OSError as e:
             if str(e) != self.error:
                 self.error = str(e)
                 print(f"can't show the alert: {e}", flush=True)
 
+    def _listen(self):
+        try:
+            self.said += os.read(self.proc.stdout.fileno(), 4096)
+        except BlockingIOError:                     # nothing new
+            pass
+
     def _answer(self):
-        code, said = self.proc.returncode, self.proc.stdout.read().split()
+        code, said = self.proc.returncode, self.said.decode(errors="replace").split()[1:]
         self.proc.stdout.close()
         if self.simple:
             # kdialog also exits with 1 if it was called wrongly, so that is no answer to a
@@ -795,7 +814,7 @@ def watch(args):
     bus = fd = known_bus = None
     astral_next_try = 0.0
     wv = None if test else WireViewPoller()
-    alarm, window, power = Alarm(), AlertWindow(test), PowerOff(test)
+    alarm, window, power = Alarm(), AlertWindow(test, args.no_window), PowerOff(test)
     apins = wvd = None
     astral_read = wv_read = published = -1e9
     published_level = 0
@@ -940,6 +959,8 @@ def main():
                     help="show the alert with fake data; 'Shut down' only does a dry run")
     ap.add_argument("--wv-screen", choices=list(WV_SCREENS),
                     help="ask the running watchdog to switch the WireView display")
+    ap.add_argument("--no-window", action="store_true",
+                    help="show alerts with kdialog instead of the window of astral-pins-tray")
     ap.add_argument("--ignore", action="store_true",
                     help="answer the open alert with Ignore, like its button")
     args = ap.parse_args()
