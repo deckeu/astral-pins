@@ -10,6 +10,7 @@ Fixes to the protection, on Linux and Windows:
   dialog program no longer stop the countdown, and a closed alert comes back.
 - *Ignore* covers the pins shown in the alert. If another pin becomes critical, you are told.
 - If the PC doesn't shut down, it is tried again every 10 s and the alert says so.
+- A critical alert that is over is closed for good: a later problem is a new alert with a full 30 s.
 - One good reading after an outage of the sensor no longer ends the countdown, and one sensor can't
   clear the other. If a sensor is lost during a critical alert, the countdown goes on.
 - New warning for a current that keeps going over the limit and back. It never shuts down the PC.

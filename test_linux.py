@@ -117,6 +117,8 @@ def run(tmp_path):
                 note(cmd[1])
                 if off == "hangs":
                     raise mod.subprocess.TimeoutExpired(cmd, 10)
+                if off == "undecodable":
+                    raise UnicodeDecodeError("utf-8", b"x", 0, 1, "bad")
                 return argparse.Namespace(returncode=off, stderr="refused")
             assert cmd[0] == "notify-send"
             note("told failed" if "could not" in text else "told 2" if "CRITICAL" in text else "told 1")
@@ -165,7 +167,13 @@ def test_old_alert_does_not_shut_down_on_one_bad_reading(run):
 
 def test_later_problem_gets_a_fresh_countdown(run):
     events = only(run(lambda t: HOT if t < 5 or t >= 300 else COOL, 340), *ALERTS)
-    assert events == [(2.0, "told 2"), (332.0, "poweroff")]
+    assert events == [(2.0, "told 2"), (302.0, "told 2"), (332.0, "poweroff")]
+
+
+@pytest.mark.parametrize("answer", ["ignore 1", ""])
+def test_closing_the_window_of_an_old_alert_ignores_nothing(run, answer):
+    events = run(lambda t: HOT if t < 5 or t >= 100 else COOL, 140, answer=(50, answer))
+    assert only(events, *ALERTS) == [(2.0, "told 2"), (102.0, "told 2"), (132.0, "poweroff")]
 
 
 def test_ignore_keeps_quiet_for_five_minutes(run):
@@ -203,7 +211,7 @@ def test_kdialog_button_works(run):
     assert only(run(lambda t: HOT, 8, alert=0, tray=False), "poweroff")[0][0] < 4
 
 
-@pytest.mark.parametrize("off", [1, "hangs"])
+@pytest.mark.parametrize("off", [1, "hangs", "undecodable"])
 def test_failure_to_turn_off_is_repeated_and_told_once(run, off):
     events = run(lambda t: HOT, 65, off=off)
     assert [t for t, _ in only(events, "poweroff")] == [32.0, 42.0, 52.0, 62.0]

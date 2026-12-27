@@ -27,7 +27,42 @@ def test_missing_readings_are_no_recovery():
     run(a, [2] * 3 + [None] * 27 + [0])
     assert a.seconds_left(30) == 2                  # one good reading isn't an all-clear
     assert run(a, [0] * 9, 31) == [] and a.deadline is not None
-    assert run(a, [0], 40) == [] and a.deadline is None
+    assert run(a, [0], 40) == [(40, "ended")] and a.deadline is None
+
+
+def test_new_fault_does_not_inherit_an_old_deadline(monkeypatch):
+    late = [2] * 4 + [0] + [None] * 55 + ["2"] * 33
+    monkeypatch.setattr(core, "LOST_SHUTS_DOWN", False)
+    assert run(core.Alarm(), late) == [(2, "show"), (60, "ended"), (62, "show"), (92, "shutdown")]
+    late[4] = 2                                     # lost while critical: the same
+    assert run(core.Alarm(), late) == [(2, "show"), (60, "ended"), (62, "show"), (92, "shutdown")]
+
+
+def test_sensor_lost_before_it_had_recovered_counts_as_critical():
+    events = run(core.Alarm(), [2] * 4 + [0] + [None] * 55 + ["2"] * 33)
+    assert events[:2] == [(2, "show"), (32, "shutdown")]
+    assert events[-3:] == [(60, "ended"), (62, "show"), (92, "shutdown")]
+
+
+def test_fine_sensor_with_gaps_neither_shuts_down_nor_hurries_a_new_fault():
+    gaps = [2] * 4 + [None if t % 5 == 0 else 0 for t in range(4, 100)]
+    assert run(core.Alarm(), gaps) == [(2, "show")]
+    assert run(core.Alarm(), gaps + [2] * 33) == [(2, "show"), (100, "ended"), (102, "show"),
+                                                  (132, "shutdown")]
+
+
+def test_recovered_alert_is_closed_completely():
+    a = core.Alarm()
+    assert run(a, [2] * 4 + [0] * 12 + [2] * 33) == [(2, "show"), (14, "ended"), (18, "show"),
+                                                     (48, "shutdown")]
+    a = core.Alarm()
+    run(a, ["1"] * 4 + [0] * 12 + ["2"] * 4)
+    assert not a.answer_ignore(20, 1) and a.shown == 2 and not a.quiet_until    # the old window
+    assert a.answer_ignore(20, 2) and run(a, ["1"] * 3, 21) == [(23, "show")]
+
+
+def test_readings_far_apart_are_not_a_lasting_problem():
+    assert run(core.Alarm(), [2, None, None] * 40) == []
 
 
 def test_a_gap_starts_the_recovery_again():
@@ -102,7 +137,7 @@ def test_time_without_readings_is_not_time_over_the_limit():
 def test_random_readings_never_break_the_rules():
     rnd = random.Random(1)
     for _ in range(1500):
-        a, good = core.Alarm(), 0
+        a, good, hot = core.Alarm(), 0, 0
         phases = [rnd.choice(["1", "2", "12", 0, 0, 1, None]) for _ in range(12)]
         for t in range(150):
             x = phases[t // 13] if rnd.random() < .8 else rnd.choice(phases)
@@ -110,9 +145,11 @@ def test_random_readings_never_break_the_rules():
             did = [e for _, e in run(a, [x], t)]
             good = good + 1 if x in (0, 1) else 0
             if before is not None:                  # the deadline never moves, it only ends
-                assert a.deadline == before or a.deadline is None and good > core.CALM_RESET_S
+                assert a.deadline == before or a.deadline is None and (
+                    good > core.CALM_RESET_S or t - hot >= core.CALM_RESET_S)
+            hot = t if isinstance(x, str) else hot
             if "shutdown" in did:
-                assert before is not None and t >= before and not good
+                assert before is not None and t >= before and x not in (0, 1)
 
 
 def test_wireview_keeps_the_users_interval_and_the_astral_is_read_faster(app, monkeypatch):  # noqa: F811
@@ -138,10 +175,13 @@ def test_wireview_keeps_the_users_interval_and_the_astral_is_read_faster(app, mo
     assert reads == {"a": 80, "w": 10} and len(shown) == 10
 
 
-@pytest.mark.parametrize("result", ["refused", "missing", "hangs", "works"])
+@pytest.mark.parametrize("result", ["refused", "missing", "hangs", "undecodable", "works"])
 def test_failure_to_turn_off_is_told_once_and_can_be_repeated(app, monkeypatch, result):  # noqa: F811
     mod, _ = app
     calls, told = [], []
+
+    def no_thread(self):
+        raise RuntimeError("can't start new thread")
 
     def command(cmd, **kw):
         calls.append(cmd)
@@ -150,6 +190,8 @@ def test_failure_to_turn_off_is_told_once_and_can_be_repeated(app, monkeypatch, 
             raise FileNotFoundError("not there")
         if result == "hangs":
             raise subprocess.TimeoutExpired(cmd, 10)
+        if result == "undecodable":
+            raise UnicodeDecodeError("cp850", b"x", 0, 1, "bad")
         return subprocess.CompletedProcess(cmd, 5 if result == "refused" else 0, "", "")
     monkeypatch.setattr(mod, "WINDOWS", True)
     monkeypatch.setattr(mod.subprocess, "run", command)
@@ -160,6 +202,9 @@ def test_failure_to_turn_off_is_told_once_and_can_be_repeated(app, monkeypatch, 
         assert m.turning_off.acquire(timeout=5)     # until the thread has ended
         m.turning_off.release()
     assert len(calls) == 3
+    monkeypatch.setattr(mod.threading.Thread, "start", no_thread)
+    m.shutdown("test")
+    assert len(calls) == 4 and not m.turning_off.locked()
     assert len(told) == (result != "works") and bool(m.problem) == (result != "works")
 
 
@@ -173,5 +218,19 @@ def test_closed_critical_alert_comes_back(app, tray, monkeypatch):  # noqa: F811
     assert "hot" in tray.dialog.text.text()
     tray.dialog.reject()
     left[0] = None
+    tray.reopen_alert()
+    assert tray.dialog is None
+
+
+def test_window_of_an_alert_that_is_over(app, tray):  # noqa: F811
+    info = {"level": 2, "rev": 1, "why": ["hot"], "readings": {}}
+    tray.on_alert(info)
+    tray.monitor.ended.emit()
+    d = tray.dialog
+    assert "stopped" in d.countdown.text() and d.ignore.text() == "Close"
+    tray.on_alert({**info, "rev": 2, "why": ["again"]})
+    assert tray.dialog is d and "again" in d.text.text() and d.ignore.text().startswith("Ignore")
+    tray.monitor.ended.emit()
+    d.reject()
     tray.reopen_alert()
     assert tray.dialog is None

@@ -365,12 +365,14 @@ class Alarm:
     """Decides when to show the alert and when to shut down.
 
     Call step() with every new reading and a monotonic time; it returns the action to
-    take: None, "show" (open or update the alert) or "shutdown" (again every
-    RETRY_S while the problem lasts, in case the PC doesn't turn off).
+    take: None, "show" (open or update the alert), "shutdown" (again every RETRY_S while
+    the problem lasts, in case the PC doesn't turn off) or "ended" (a critical alert is
+    over by itself; a later problem is a new alert with its own countdown).
     Call answer_ignore() only when the user pressed Ignore.
 
     A critical alert has one deadline. More faults don't move it; it ends when every sensor
-    that was critical has been fine for CALM_RESET_S without a gap, or by Ignore.
+    that was critical has been fine for CALM_RESET_S without a gap, or by Ignore. If gaps
+    prevented that, a new problem still doesn't inherit the old deadline (see stale()).
     """
 
     def __init__(self):
@@ -379,6 +381,7 @@ class Alarm:
         self.shown = 0                  # level of the open alert, 0 = none
         self.deadline = None            # when an open critical alert turns the PC off
         self.next_try = 0.0
+        self.last_critical = 0.0
         self.quiet_until = {}           # "warnings" or (sensor, fault) -> time
         self.rev = 0                    # number of the latest version of the alert ...
         self.told = {}                  # ... the faults in it ...
@@ -391,16 +394,31 @@ class Alarm:
 
     def answer_ignore(self, now, rev=None):
         """Silences what version rev of the alert named: warnings as a whole, critical
-        faults one by one. Anything newer raises a new alert."""
-        if not self.shown:
-            return
+        faults one by one. Anything newer raises a new alert. Returns False, and does
+        nothing, if that version belongs to an alert that is over."""
+        seen = self.versions.get(self.rev if rev is None else rev)
+        if seen is None:
+            return False
         self.quiet_until["warnings"] = now + REALERT_S
-        for fault, level in self.versions.get(self.rev if rev is None else rev, {}).items():
+        for fault, level in seen.items():
             if level == 2:
                 self.quiet_until[fault] = now + REALERT_S
+        self.close()
+        return True
+
+    def close(self):
         self.shown, self.deadline, self.told, self.versions = 0, None, {}, {}
         for s in self.sensors.values():
             s.forget_alert()
+
+    def calmed_down(self, now):
+        return all(s.calm_since is not None and now - s.calm_since >= CALM_RESET_S
+                   for s in self.sensors.values() if s.involved)
+
+    def stale(self, now):
+        """The last critical reading is long ago, and the sensors were fine after it."""
+        return now - self.last_critical >= CALM_RESET_S and not any(
+            s.hot and (LOST_SHUTS_DOWN or not s.lost) for s in self.sensors.values() if s.involved)
 
     def swinging(self):
         """The sensors whose current keeps going over the limit and back."""
@@ -409,13 +427,20 @@ class Alarm:
     def step(self, readings, now):
         """readings: {sensor: {fault: level 1 or 2}}, or None for a sensor that can't be read.
         Leave out a sensor that has nothing new."""
+        active = {name: {f: lv for f, lv in faults.items() if now >= self.quiet_until.get(
+            "warnings" if lv == 1 else (name, f), 0)} for name, faults in readings.items() if faults}
+        ended = False
+        if any(2 in found.values() for found in active.values()):
+            if self.deadline is not None and self.stale(now):
+                self.close()
+                ended = True
+            self.last_critical = now
         for name, faults in readings.items():
             s = self.sensors.setdefault(name, SensorState())
             if faults is None:
                 s.missed(now)
                 continue
-            s.add(faults, {f: lv for f, lv in faults.items() if now >= self.quiet_until.get(
-                "warnings" if lv == 1 else (name, f), 0)}, now)
+            s.add(faults, active.get(name, {}), now)
             if s.swings and now < self.quiet_until.get("warnings", 0):
                 s.wanted = s.wanted if s.wanted == 2 else 0
         sensors = self.sensors.values()
@@ -423,15 +448,12 @@ class Alarm:
         wanted = max((s.wanted for s in sensors), default=0)
         for s in sensors:
             s.involved |= s.wanted == 2
-        if self.deadline is not None and all(
-                s.calm_since is not None and now - s.calm_since >= CALM_RESET_S
-                for s in sensors if s.involved):
-            self.deadline = None        # calmed down: a later problem starts afresh
-            for s in sensors:
-                s.involved = False
+        if self.deadline is not None and self.calmed_down(now):
+            self.close()
+            return "ended"
 
         if self.deadline is not None and now >= self.next_try and any(
-                s.wanted == 2 and (LOST_SHUTS_DOWN or not s.lost) for s in sensors):
+                s.dangerous(now) for s in sensors):
             self.next_try = now + RETRY_S
             return "shutdown"
         faults = {(name, f): lv for name, s in self.sensors.items() for f, lv in s.active.items()}
@@ -441,7 +463,7 @@ class Alarm:
         if wanted == 2 and self.deadline is None:
             self.deadline = self.next_try = now + AUTO_SHUTDOWN_S
         if not news:
-            return None
+            return "ended" if ended else None
         self.told = {f: max(lv, self.told.get(f, 0)) for f, lv in {**self.told, **faults}.items()}
         self.rev += 1
         self.versions[self.rev] = self.told
@@ -456,6 +478,7 @@ class SensorState:
         self.level = 0                  # level that has lasted
         self.lost = False
         self.over = deque()             # (time, seconds) above the limit, for swings
+        self.hot = False                # the last reading was critical, and not ignored
         self.forget_alert()
 
     def forget_alert(self):
@@ -476,6 +499,13 @@ class SensorState:
             self.forget_alert()
             self.level, self.involved = 0, involved
 
+    def dangerous(self, now):
+        """Reason to shut down at the deadline: it is critical, or was when it got lost, or it
+        got lost before it had been fine for long enough. A short gap alone is no reason."""
+        if self.lost and not LOST_SHUTS_DOWN:
+            return False
+        return self.wanted == 2 or self.involved and self.lost and now - self.last > FORGET_S
+
     def lasting(self, ignored_too, faults, now):
         top, lasting = max(faults.values(), default=0), 0
         for k in (1, 2):
@@ -489,10 +519,12 @@ class SensorState:
     def add(self, faults, active, now):
         # A reading stands for the time since the one before, unless some were missed.
         span = 0 if self.lost or self.last is None else min(now - self.last, MAX_SPAN_S)
-        self.last, self.lost, self.active = now, False, active
+        if self.last is not None and now - self.last > MAX_SPAN_S:
+            self.runs = {}              # nobody knows what happened meanwhile
+        self.last, self.lost, self.active, self.hot = now, False, active, 2 in active.values()
         self.level = self.lasting(True, faults, now)
         self.wanted = self.lasting(False, active, now)
-        if 2 in active.values():
+        if self.hot:
             self.over.append((now, span))
             self.calm_since = None
         elif self.calm_since is None:
@@ -591,21 +623,33 @@ class PowerOff:
             return
         self.busy = True
         print(f"SHUTDOWN{' (test, dry run)' if self.test else ''}: {why}", flush=True)
-        threading.Thread(target=self._run, daemon=True).start()
+        try:
+            threading.Thread(target=self._run, daemon=True).start()
+        except RuntimeError as e:                   # no more threads: measuring has to wait
+            print(f"no thread for the shutdown: {e}", flush=True)
+            self._run()
 
     def _run(self):
         try:
+            problem = self._ask_systemd()
+            told, self.problem = self.problem, problem
+            if problem:
+                print(f"shutdown failed: {problem}", flush=True)
+                if not told:
+                    tell("The PC could not be shut down", "Turn it off by hand now: the GPU power "
+                         f"connector may overheat. ({problem})")
+        finally:                                    # the next try must always be possible
+            self.busy = False
+
+    def _ask_systemd(self):
+        """Returns None if it worked, else what went wrong."""
+        try:
             r = subprocess.run(["systemctl", "poweroff"] + (["--dry-run"] if self.test else []),
-                               capture_output=True, text=True, timeout=self.TIMEOUT_S)
-            problem = None if r.returncode == 0 else (r.stderr or "").strip() or f"error {r.returncode}"
-        except (OSError, subprocess.SubprocessError) as e:
-            problem = str(e)
-        if problem:
-            print(f"shutdown failed: {problem}", flush=True)
-            if not self.problem:
-                tell("The PC could not be shut down", "Turn it off by hand now: the GPU power "
-                     f"connector may overheat. ({problem})")
-        self.problem, self.busy = problem, False
+                               capture_output=True, text=True, errors="replace",
+                               timeout=self.TIMEOUT_S)
+        except Exception as e:
+            return str(e) or type(e).__name__
+        return None if r.returncode == 0 else (r.stderr or "").strip() or f"error {r.returncode}"
 
 
 class AlertWindow:
@@ -631,6 +675,15 @@ class AlertWindow:
         news, self.level = level > self.level, level
         return title if news else None
 
+    def ended(self):
+        """The problem is over. An open window says so until it is closed; the next alert
+        counts as new."""
+        self.level = 0
+        if self.proc is None:
+            self.close()
+        else:
+            self.info["ended"] = True
+
     def update(self, deadline, problem, now):
         """Keeps the window open and up to date; returns None, "shutdown" or ("ignore", rev)."""
         if self.info is None:
@@ -643,6 +696,9 @@ class AlertWindow:
         if self.proc is not None and self.proc.poll() is not None:
             answer = self._answer()
             self.proc, self.reopen_at = None, now + REOPEN_S
+            if self.info.get("ended") and answer != "shutdown":
+                self.close()
+                return None
             if answer is None:
                 print("the alert closed without an answer", flush=True)
         elif self.proc is None and now >= self.reopen_at and (deadline is not None or self.level == 1):
@@ -785,7 +841,7 @@ def watch(args):
                     lost_notified = True
 
         # --- source 2: WireView Pro II (USB serial, optional) ---
-        if wv and t0 - wv_read >= interval - 0.005:
+        if wv and t0 - wv_read >= min(interval, MAX_MS / 1000) - 0.005:
             wv_read = t0
             wvd = readings["wireview"] = wv.poll()
 
@@ -830,6 +886,10 @@ def watch(args):
                                                       ("WireView Pro II (inline)", wvd and wvd["pins"])) if p))
             if title:
                 threading.Thread(target=tell, args=(title, "; ".join(why)), daemon=True).start()
+        elif action == "ended":
+            print("no longer critical, countdown stopped", flush=True)
+            window.ended()
+            power.problem = None
         elif action == "shutdown":                  # unanswered, and the problem is still there
             power.start("no answer and still critical")
         answer = window.update(alarm.deadline, power.problem, now)
@@ -838,10 +898,13 @@ def watch(args):
         if answer == "shutdown":
             power.start("chosen by user")
         elif answer:
-            print(f"user ignored level-{alarm.shown} alert", flush=True)
-            alarm.answer_ignore(now, answer[1])
-            window.close()
-            power.problem = None
+            level = alarm.shown
+            if alarm.answer_ignore(now, answer[1]):
+                print(f"user ignored level-{level} alert", flush=True)
+                window.close()
+                power.problem = None
+            else:                                   # it was for an alert that is over
+                window.reopen_at = now
         if test and (answer or action == "shutdown"):
             time.sleep(2)                           # the dry run ends in its own thread
             window.close()

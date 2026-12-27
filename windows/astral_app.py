@@ -173,7 +173,8 @@ class Monitor(QObject):
     The shutdown decision is made here, so it doesn't depend on the UI responding.
     """
     updated = Signal(dict)          # {"astral": state, "wireview": state}
-    alert = Signal(dict)            # open or replace the alert dialog
+    alert = Signal(dict)            # open or update the alert dialog
+    ended = Signal()                # a critical alert is over by itself
     notice = Signal(str)
     finished = Signal()             # test mode only: the dry run is over
 
@@ -211,9 +212,9 @@ class Monitor(QObject):
     def ignore(self, rev=None):
         """rev: the version of the alert the user has seen."""
         with self.lock:
-            log.info("alert ignored by user")
-            self.alarm.answer_ignore(time.monotonic(), rev)
-            self.problem = None
+            if self.alarm.answer_ignore(time.monotonic(), rev):
+                log.info("alert ignored by user")
+                self.problem = None
         if self.dry_run:
             self.finished.emit()
 
@@ -231,24 +232,36 @@ class Monitor(QObject):
             self.turning_off.release()
             self.finished.emit()
             return
-        threading.Thread(target=self._turn_off, name="shutdown", daemon=True).start()
+        try:
+            threading.Thread(target=self._turn_off, name="shutdown", daemon=True).start()
+        except RuntimeError as e:                   # no more threads: the caller has to wait
+            log.error("no thread for the shutdown: %s", e)
+            self._turn_off()
 
     def _turn_off(self):
+        try:
+            problem = self._ask_windows()
+            told, self.problem = self.problem, problem
+            if problem:
+                log.error("shutdown failed: %s", problem)
+                if not told:                        # once; the alert keeps showing it
+                    self.notice.emit("Windows refused the shutdown. Turn the PC off now.")
+        finally:                                    # the next try must always be possible
+            self.turning_off.release()
+
+    @staticmethod
+    def _ask_windows():
+        """Returns None if it worked, else what went wrong."""
         exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "shutdown.exe")
         try:
             r = subprocess.run([exe, "/s", "/f", "/t", "0"], capture_output=True, text=True,
-                               timeout=SHUTDOWN_TIMEOUT_S,
+                               errors="replace", timeout=SHUTDOWN_TIMEOUT_S,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            problem = None if r.returncode in (0, 1115) else \
-                r.stderr.strip() or f"error {r.returncode}"        # 1115: already shutting down
-        except (OSError, subprocess.SubprocessError) as e:
-            problem = str(e)
-        if problem:
-            log.error("shutdown failed: %s", problem)
-            if not self.problem:                # once; the alert keeps showing it
-                self.notice.emit("Windows refused the shutdown. Turn the PC off now.")
-        self.problem = problem
-        self.turning_off.release()
+        except Exception as e:
+            return str(e) or type(e).__name__
+        if r.returncode in (0, 1115):               # 1115: already shutting down
+            return None
+        return r.stderr.strip() or f"error {r.returncode}"
 
     # --- monitor thread
     def _run(self):
@@ -303,6 +316,10 @@ class Monitor(QObject):
         if action == "show":
             log.warning("alert level %d: %s", shown, "; ".join(why))
             self.alert.emit({"level": shown, "rev": rev, "why": why, "readings": readings})
+        elif action == "ended":
+            log.info("no longer critical, countdown stopped")
+            self.problem = None
+            self.ended.emit()
         elif action == "shutdown":
             self.shutdown("critical alert unanswered: " + "; ".join(why))
 
@@ -942,7 +959,7 @@ class AlertDialog(QDialog):
                          | Qt.WindowCloseButtonHint | Qt.CustomizeWindowHint)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WA_DeleteOnClose)
-        self.monitor, self.info = monitor, None
+        self.monitor, self.info, self.over = monitor, None, False
         self.text = QLabel()
         self.text.setWordWrap(True)
         self.text.setMinimumWidth(500)
@@ -973,7 +990,8 @@ class AlertDialog(QDialog):
         if self.info is not None:                   # nobody can have read the new text yet
             self.ignore.setEnabled(False)
             self.wait.start()
-        self.info, critical = info, info["level"] == 2
+        self.info, critical, self.over = info, info["level"] == 2, False
+        self.ignore.setText("Ignore for 5 minutes")
         self.setWindowTitle(("TEST - " if self.monitor.dry_run else "") + "GPU power connector "
                             + ("CRITICAL" if critical else "warning"))
         rows = []
@@ -987,13 +1005,20 @@ class AlertDialog(QDialog):
                             "down, and check the connector and the cable.<br>Shutting down closes all programs; unsaved work is lost.")
         self.tick()
 
+    def ended(self):
+        """The problem is over: the dialog stays for a user who was away."""
+        self.over = True
+        self.ignore.setText("Close")
+        self.tick()
+
     def tick(self):
         left, problem = self.monitor.seconds_left(), self.monitor.problem
         self.countdown.setVisible(bool(problem) or self.info["level"] == 2)
         self.countdown.setText(
             "The PC could not be shut down. Turn it off by hand now!" if problem else
             f"The PC shuts down in {math.ceil(left)} s unless you press Ignore."
-            if left is not None else "The current has dropped back; the countdown has stopped.")
+            if left is not None else "The current has dropped back; the countdown has stopped."
+            if self.over else "")
 
     def shut_down(self):
         self.monitor.shutdown("chosen by user")
@@ -1003,7 +1028,7 @@ class AlertDialog(QDialog):
         self.close_quietly()
 
     def reject(self):                               # Esc or the close button
-        if self.info["level"] < 2:                  # a warning never shuts down
+        if self.info["level"] < 2 and not self.over:    # a warning never shuts down
             self.monitor.ignore(self.info["rev"])
         self.close_quietly()
 
@@ -1254,6 +1279,7 @@ class Tray(QObject):
 
         monitor.updated.connect(self.on_update)
         monitor.alert.connect(self.on_alert)
+        monitor.ended.connect(self.on_ended)
         monitor.notice.connect(self.notify)
         self.timer = QTimer(self, interval=2000, timeout=self.redraw)   # shows stale data as such
         self.timer.start()
@@ -1411,6 +1437,11 @@ class Tray(QObject):
         else:
             self.open_alert()
         QApplication.beep()
+
+    def on_ended(self):
+        self.alert_info = None
+        if self.dialog is not None:
+            self.dialog.ended()
 
     def open_alert(self):
         self.dialog = AlertDialog(self.alert_info, self.monitor)

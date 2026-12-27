@@ -1473,12 +1473,13 @@ class AlertWindow(Gtk.Window):
                 + f"\n\n<tt>{esc(info['tables'])}</tt>\n\nThe connector may overheat. Close the game or "
                 "other load, shut down, and check the connector and the cable.")
         self.info = info
+        self.ignore.set_label("Close" if info.get("ended") else "Ignore for 5 minutes")
         if info.get("problem"):
             left = "The PC could not be shut down. Turn it off by hand now!"
-        elif info["level"] < 2:
-            left = ""
-        elif info.get("deadline") is None:
+        elif info.get("ended"):
             left = "The current has dropped back; the countdown has stopped."
+        elif info["level"] < 2 or info.get("deadline") is None:
+            left = ""
         else:
             left = (f"The PC shuts down in {max(0, math.ceil(info['deadline'] - time.monotonic()))} s "
                     "unless you press Ignore.")

@@ -118,10 +118,10 @@ def test_ignored_warning_does_not_silence_critical():
 
 def test_old_alert_plus_new_spike_restarts_the_countdown():
     a = core.Alarm()
-    run(a, [2] * 5 + [0] * 600)                 # alert left open, problem long gone
+    assert run(a, [2] * 5 + [0] * 600) == [(2, "show"), (15, "ended")]
     assert a.seconds_left(605) is None
     assert run(a, [2, 0, 0], 605) == []         # one bad sample must not shut down
-    assert run(a, [2] * 40, 700)[0] == (732, "shutdown")
+    assert run(a, [2] * 33, 700) == [(702, "show"), (732, "shutdown")]
 
 
 def test_short_dip_keeps_the_countdown():
