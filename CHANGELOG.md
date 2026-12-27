@@ -17,6 +17,7 @@ Fixes to the protection, on Linux and Windows:
 - The Astral's sensor is checked 4 times a second, whatever the measuring interval is.
 - Linux: the alert is a window that stays above games and doesn't take the keyboard. Without the
   tray program, or with one of an older version, kdialog is used, and `astral-pins --ignore` answers the alert.
+- Linux: the installer stops if no alert could be shown, unless you use `--headless`.
 - Linux: systemd restarts the watchdog if it hangs.
 
 ## 1.4.0 — 2026-12-24

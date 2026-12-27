@@ -4,6 +4,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import sys
 import time
 
@@ -289,3 +291,30 @@ def test_scenarios(run, amps, expected):
 def test_maximum_difference_is_adjustable(run, spread, expected):
     events = run(lambda t: (5, 3, 4, 4, 4, 4), 20, spread=spread)
     assert [e for _, e in only(events, *ALERTS)] == expected
+
+
+@pytest.mark.parametrize("args,gtk,kdialog,installed", [
+    ([], True, False, "--watch"), ([], False, True, "--watch --no-window"), ([], False, False, None),
+    (["--no-tray"], True, True, "--watch --no-window"), (["--no-tray"], True, False, None),
+    (["--headless"], True, False, "--watch --no-window")])
+def test_installer_needs_a_way_to_show_alerts(tmp_path, args, gtk, kdialog, installed):
+    """Runs install.sh with a PATH that holds nothing but harmless commands and stand-ins."""
+    tools, home, log = tmp_path / "bin", tmp_path / "home", tmp_path / "log"
+    tools.mkdir()
+    home.mkdir()
+    for name in ("bash", "sed", "install", "dirname", "id", "env"):
+        (tools / name).symlink_to(shutil.which(name))
+    python = f'case "$2" in *GtkLayerShell*) exit {0 if gtk else 1};; esac; echo 3'
+    for name, code in {"systemctl": f'echo "$*" >> {log}', "sleep": "", "notify-send": "", "python3": python,
+                       **({"kdialog": ""} if kdialog else {})}.items():
+        (tools / name).write_text(f"#!{shutil.which('bash')}\n{code}\n")
+        (tools / name).chmod(0o755)
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "install.sh")
+    r = subprocess.run([str(tools / "bash"), script, *args], env={"PATH": str(tools), "HOME": str(home)},
+                       capture_output=True, text=True, timeout=30)
+    if installed is None:
+        assert r.returncode == 1 and "--headless" in r.stderr
+        assert not list(home.iterdir()) and not log.exists()        # nothing copied or restarted
+    else:
+        unit = (home / ".config/systemd/user/astral-pins.service").read_text()
+        assert r.returncode == 0 and f"/astral-pins {installed}\n" in unit, r.stderr
