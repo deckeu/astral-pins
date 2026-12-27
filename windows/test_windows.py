@@ -34,7 +34,8 @@ def test_astral_pins_are_reversed():
 def test_garbage_is_implausible_but_overcurrent_is_not():
     assert not core.plausible(core.decode_astral(b"\xff" * 24))
     assert not core.plausible(core.decode_astral(b"\0" * 24))
-    assert core.plausible([(1, 12.0, 22.0)] + [(p, 12.0, 1.0) for p in range(2, 7)])
+    for a in (22.0, 26.0, 31.0, 60.0):
+        assert core.plausible([(1, 12.0, a)] + [(p, 12.0, 1.0) for p in range(2, 7)])
 
 
 def test_wireview_frame():
@@ -77,8 +78,13 @@ def test_assess(p, faults, level):
 
 # ---------------------------------------------------------------- alarm ---
 def run(alarm, levels, t0=0):
-    """Feed one level per second; returns [(time, action)]."""
-    return [(t0 + i, a) for i, lv in enumerate(levels) if (a := alarm.step(lv, t0 + i))]
+    """Feed one level per second; returns [(time, action)]. Instead of a level: the numbers of
+    the critical pins as text, or a dict with one of these for each sensor."""
+    def reading(x):
+        return x if x is None else {f"pin {p}": 2 for p in x} if isinstance(x, str) \
+            else {"pin 1": x} if x else {}
+    return [(t0 + i, a) for i, x in enumerate(levels) if (a := alarm.step(
+        {k: reading(v) for k, v in (x if isinstance(x, dict) else {"s": x}).items()}, t0 + i))]
 
 
 def test_unanswered_critical_shuts_down_after_30s():
@@ -99,8 +105,8 @@ def test_ignore_silences_for_five_minutes():
     a = core.Alarm()
     run(a, [2] * 10)
     a.answer_ignore(10)
-    assert run(a, [2] * 299, 11) == []
-    assert run(a, [2], 310) == [(310, "show")]
+    assert run(a, [2] * 299, 11) == [] and a.level == 2     # still displayed as critical
+    assert run(a, [2] * 3, 310) == [(312, "show")]
 
 
 def test_ignored_warning_does_not_silence_critical():
@@ -112,10 +118,10 @@ def test_ignored_warning_does_not_silence_critical():
 
 def test_old_alert_plus_new_spike_restarts_the_countdown():
     a = core.Alarm()
-    run(a, [2] * 5 + [0] * 600)                 # alert left open, problem long gone
+    assert run(a, [2] * 5 + [0] * 600) == [(2, "show"), (15, "ended")]
     assert a.seconds_left(605) is None
     assert run(a, [2, 0, 0], 605) == []         # one bad sample must not shut down
-    assert run(a, [2] * 40, 700)[0] == (732, "shutdown")
+    assert run(a, [2] * 33, 700) == [(702, "show"), (732, "shutdown")]
 
 
 def test_short_dip_keeps_the_countdown():
@@ -131,7 +137,8 @@ def test_timing_does_not_depend_on_the_interval(ms):
     def feed(seconds):
         a = core.Alarm()
         n = int(seconds * 1000 / ms) + 1
-        return [(i * ms / 1000, act) for i in range(n) if (act := a.step(2, i * ms / 1000))]
+        return [(i * ms / 1000, act) for i in range(n)
+                if (act := a.step({"s": {"pin 1": 2}}, i * ms / 1000))]
     assert feed(1.7) == []                          # a short spike, however many samples
     (t1, a1), (t2, a2) = feed(38)[:2]
     assert (a1, a2) == ("show", "shutdown") and 1.8 <= t1 <= 4 and 30 <= t2 - t1 <= 30 + ms / 1000
@@ -159,7 +166,8 @@ def test_linux_has_the_same_limits_and_rules():
     mine, linux, phone = (open(os.path.join(here, f), encoding="utf-8").read() for f in
                           ("astral_core.py", "../astral-pins", "../astral_phone.py"))
     for a, b in (("# 600 W is 50 A", "SUSTAIN, "), ("SPREAD_A = ", "VSAG_V = "),
-                 ("def valid_spread(", "def assess(")):
+                 ("LOST_SHUTS_DOWN = ", "\n\n"), ("def plausible(", "\n\n"),
+                 ("def valid_spread(", "class Alarm:")):
         part = mine[mine.index(a):]
         assert part[:part.index(b)] in linux
     assert f"config, {core.WARN_A}, {core.LIMIT_A}," in phone
@@ -383,10 +391,24 @@ def test_dialog_answers(app, monkeypatch):
         m.tick()
     d = mod.AlertDialog(infos[0], m)
     assert "shuts down in" in d.countdown.text()
-    d.reject()
+    d.show()
+    d.reject()                                      # Esc hides it, nothing else
+    assert m.alarm.shown == 2 and m.seconds_left() is not None
+    d = mod.AlertDialog(infos[0], m)
+    d.show()
+    d.close()                                       # the same for the close button
+    assert m.alarm.shown == 2 and m.seconds_left() is not None
+    d = mod.AlertDialog(infos[0], m)
+    m.problem = "refused"
+    d.tick()
+    assert "by hand" in d.countdown.text()
+    d.tell({**infos[0], "why": ["something new"]})
+    assert "something new" in d.text.text() and not d.ignore.isEnabled()
+    d.ignore.setEnabled(True)
+    d.ignore.click()
     assert m.alarm.shown == 0 and not m.shutting_down
     d = mod.AlertDialog(infos[0], m)
-    d.shut_down()
+    d.off.click()
     assert m.shutting_down
     d.close_quietly()
 
@@ -521,6 +543,23 @@ def test_stacked_pins_add_up_to_one_measured_total(app, unit):
     assert mod.stack(0, [0] * 6, "W") == [0] * 6
 
 
+@pytest.mark.parametrize("icon", [(1066, 700), (1100, 764), (5, 764), (1270, 10)])
+@pytest.mark.parametrize("bar,side", [((0, 0, 0, 48), "bottom"), ((0, 48, 0, 0), "top"),
+                                      ((60, 0, 0, 0), "left"), ((0, 0, 60, 0), "right"),
+                                      ((0, 0, 0, 0), None)])
+@pytest.mark.parametrize("origin", [(0, 0), (-1280, 200)])
+def test_popup_touches_the_taskbar(app, icon, bar, side, origin):
+    mod, _ = app
+    full = mod.QRect(*origin, 1280, 800)
+    area = full.adjusted(bar[0], bar[1], -bar[2], -bar[3])
+    anchor = mod.QRect(full.x() + icon[0], full.y() + icon[1], 16, 24)
+    x, y, at = mod.beside_taskbar(400, 446, anchor, full, area)
+    r = mod.QRect(x, y, 400, 446)
+    assert at == side and area.contains(r)          # and never covers the taskbar
+    if side:
+        assert getattr(r, side)() == getattr(area, side)()
+
+
 def test_old_setting_still_opens_the_pin_graphs(app):
     mod, _ = app
     assert mod.Readout([mod.Source("astral")], {"pin_graphs": True}, print).shown() == "pins"
@@ -603,6 +642,7 @@ def tray(app, monkeypatch, tmp_path):
     monkeypatch.setattr(t.tray, "showMessage", lambda *a: t.told.append(a[1]))
     t.app = type("App", (), {"quit": lambda self: t.quits.append(1)})()
     yield t
+    t.reopen.stop()
     t.timer.stop()
     t.tray.hide()
 

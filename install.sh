@@ -4,16 +4,19 @@
 #
 #   ./install.sh            user install: programs + systemd user services
 #   ./install.sh --system   also install udev rules + i2c-dev autoload (sudo)
-#   ./install.sh --no-tray  skip the tray icon service
+#   ./install.sh --no-tray  skip the tray icon service; alerts then need kdialog
+#   ./install.sh --headless like --no-tray, but kdialog may be missing: then a critical alert
+#                           can only be answered with "astral-pins --ignore"
 set -euo pipefail
 cd "$(dirname "$0")"
 
-SYSTEM=0 TRAY=1
+SYSTEM=0 TRAY=1 HEADLESS=0
 for a in "$@"; do
   case "$a" in
     --system) SYSTEM=1 ;;
     --no-tray) TRAY=0 ;;
-    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    --headless) TRAY=0 HEADLESS=1 ;;
+    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
     *) echo "unknown option: $a" >&2; exit 2 ;;
   esac
 done
@@ -36,7 +39,19 @@ if [ "$TRAY" = 1 ]; then
     TRAY=0
   fi
 fi
-command -v kdialog >/dev/null && ok "kdialog (alert dialog)" || warn "kdialog not found - alert dialogs need it (KDE Plasma)"
+if command -v kdialog >/dev/null; then
+  ok "kdialog (alert dialog)"
+elif [ "$TRAY" = 1 ]; then
+  warn "kdialog not found - alerts are only shown by the tray program"
+elif [ "$HEADLESS" = 1 ]; then
+  warn "no alert window: a critical alert shuts the PC down after 30 s unless you run"
+  warn "  astral-pins --ignore"
+else
+  echo "Nothing installed: without the tray program or kdialog no alert can be shown, but the" >&2
+  echo "PC would still shut down 30 s after a critical one. Install kdialog or the packages for" >&2
+  echo "the tray, or use --headless if that is what you want." >&2
+  exit 1
+fi
 command -v notify-send >/dev/null && ok "notify-send" || warn "notify-send not found - no desktop notifications"
 
 if [ "$SYSTEM" = 1 ]; then
@@ -71,6 +86,8 @@ echo "Installing for ${USER:-$(id -un)}"
 install -Dm755 astral-pins "$BIN/astral-pins"
 ok "$BIN/astral-pins"
 install -Dm644 systemd/astral-pins.service "$UNITS/astral-pins.service"
+# Without the tray (an old one may still be there) alerts are shown by kdialog.
+[ "$TRAY" = 1 ] || sed -i 's/^ExecStart=.* --watch$/& --no-window/' "$UNITS/astral-pins.service"
 install -Dm755 astral_phone.py "$BIN/astral-pins-phone"
 install -Dm644 systemd/astral-pins-phone.service "$UNITS/astral-pins-phone.service"
 ok "$BIN/astral-pins-phone (off until you turn it on)"

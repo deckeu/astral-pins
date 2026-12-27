@@ -7,6 +7,9 @@ PartOf=graphical-session.target
 ExecStart=%h/.local/bin/astral-pins --watch
 Restart=on-failure
 RestartSec=5
+# Restart it if it hangs, too: it reports to systemd every time it measures.
+WatchdogSec=30
+NotifyAccess=main
 
 [Install]
 WantedBy=graphical-session.target

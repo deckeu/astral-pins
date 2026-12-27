@@ -33,7 +33,7 @@ PROBE = b"astral-pins?"
 MAX_WRONG, BLOCK_S = 5, 60          # wrong codes per address before it has to wait
 MAX_CLIENTS = 16
 MIN_MS, MAX_MS, DEFAULT_MS = 100, 2000, 1000     # measuring interval
-__version__ = "1.4.0"
+__version__ = "1.4.1"
 
 # --- updates (the same code in astral_phone.py and astral-pins-tray)
 RELEASES = "https://github.com/deckeu/astral-pins/releases/latest"

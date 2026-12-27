@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.4.1 — 2026-12-27
+
+Fixes to the protection, on Linux and Windows:
+
+- Very high currents (over 25 A on Linux, 30 A on Windows) were taken for a broken sensor. They
+  raise the alert now; garbage is recognised by its voltage.
+- Only the *Ignore* button silences a critical alert. Esc, the close button, a crash or a missing
+  dialog program no longer stop the countdown, and a closed alert comes back.
+- *Ignore* covers the pins shown in the alert. If another pin becomes critical, you are told.
+- If the PC doesn't shut down, it is tried again every 10 s and the alert says so.
+- A critical alert that is over is closed for good: a later problem is a new alert with a full 30 s.
+- One good reading after an outage of the sensor no longer ends the countdown, and one sensor can't
+  clear the other. If a sensor is lost during a critical alert, the countdown goes on.
+- New warning for a current that keeps going over the limit and back. It never shuts down the PC.
+- The Astral's sensor is checked 4 times a second, whatever the measuring interval is.
+- Linux: the alert is a window that stays above games and doesn't take the keyboard. Without the
+  tray program, or with one of an older version, kdialog is used, and `astral-pins --ignore` answers the alert.
+- Linux: the installer stops if no alert could be shown, unless you use `--headless`.
+- Linux: systemd restarts the watchdog if it hangs.
+
+Also new, on Linux, Windows and Android: the area below the graph lines is filled.
+
+Fixed (Windows): the popup sits on the taskbar. It floated above it if the icon was among the hidden ones.
+
 ## 1.4.0 — 2026-12-24
 
 - New limits: critical from 9.2 A per pin (was 9.5), the lower end of what the contacts are rated

@@ -476,6 +476,18 @@ final class DashView extends View {
                 p.setColor(Ui.PANEL);
                 c.drawPath(path, p);
             }
+            if (which >= 0) {                       // see-through, so the limits stay visible
+                path.rewind();
+                path.moveTo(xs[from], y + gh);
+                for (int k = from; k <= i; k++) path.lineTo(xs[k], ys[k]);
+                path.lineTo(xs[i], y + gh);
+                path.close();
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(col);
+                p.setAlpha(77);
+                c.drawPath(path, p);
+                p.setAlpha(255);
+            }
             path.rewind();
             path.moveTo(xs[from], ys[from]);
             for (int k = from + 1; k <= i; k++) path.lineTo(xs[k], ys[k]);
