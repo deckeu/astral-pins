@@ -117,6 +117,7 @@ def unbroken(points, gap):
     return runs
 
 
+FILL = 0.3              # opacity of the area below a line
 # Pin areas of the stacked graph. None is close to the green, amber and red of the status, and
 # neighbours stay distinct with the common kinds of colour blindness.
 PINS = [tuple(int(c[i:i + 2], 16) / 255 for i in (0, 2, 4)) for c in
@@ -1262,6 +1263,12 @@ class Readout(Gtk.Window):
                 cr.close_path()
                 cr.set_source_rgb(*PINS[i]); cr.fill_preserve()
                 cr.set_source_rgb(*PANEL); cr.set_line_width(1); cr.stroke()
+        for run in () if areas else runs:               # see-through, so the limits stay visible
+            cr.move_to(run[0][0], y + gh)
+            for s in run:
+                cr.line_to(*s[:2])
+            cr.line_to(run[-1][0], y + gh)
+        cr.set_source_rgba(*col, FILL); cr.fill()
         for run in runs:
             cr.move_to(*run[0][:2])
             for s in run[1:]:

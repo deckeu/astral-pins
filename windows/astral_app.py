@@ -73,6 +73,7 @@ def unbroken(points, gap):
     return runs
 
 
+FILL = 0.3              # opacity of the area below a line
 # Pin areas of the stacked graph. None is close to the green, amber and red of the status, and
 # neighbours stay distinct with the common kinds of colour blindness.
 PINS = [QColor("#" + c) for c in "2a76c3 a32c74 9583fa 08acb9 7444b4 d76ac0".split()]
@@ -826,7 +827,14 @@ class Readout(QWidget):
                 area.closeSubpath()
                 p.fillPath(area, PINS[i])
                 p.strokePath(area, QPen(PANEL, 1))
-        path = QPainterPath()
+        path, below = QPainterPath(), QPainterPath()
+        for run in () if areas else runs:               # see-through, so the limits stay visible
+            below.moveTo(run[0][0], y + gh)
+            for s in run:
+                below.lineTo(*s[:2])
+            below.lineTo(run[-1][0], y + gh)
+            below.closeSubpath()
+        p.fillPath(below, alpha(color, FILL))
         for run in runs:
             path.moveTo(*run[0][:2])
             for s in run[1:]:

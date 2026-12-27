@@ -20,6 +20,8 @@ Fixes to the protection, on Linux and Windows:
 - Linux: the installer stops if no alert could be shown, unless you use `--headless`.
 - Linux: systemd restarts the watchdog if it hangs.
 
+Also new, on Linux, Windows and Android: the area below the graph lines is filled.
+
 ## 1.4.0 — 2026-12-24
 
 - New limits: critical from 9.2 A per pin (was 9.5), the lower end of what the contacts are rated
